@@ -20,6 +20,12 @@ queries are the profile section texts as built by the caller
 (``f"{name}\\n\\n{text}"``). Each item's score is its max across sections; the
 winning section name is recorded for calibration.
 
+Documents are truncated to :data:`MAX_RERANK_DOC_CHARS` characters (same
+bounded-input rationale as the LLM prompts in :mod:`matomeru.llm`): the
+reranker sidecar rejects a request whose query + document exceed its physical
+batch size with HTTP 500, and an unbounded ``selftext`` let a single long
+thread fail the whole run.
+
 Failure semantics: any exception from the reranker client propagates to the
 caller, which fails the run (fail-early, consistent with collection failures).
 A missing score for a collected item is a response integrity failure in the
@@ -38,6 +44,28 @@ from matomeru.models import ArxivPaper, RedditThread
 from matomeru.reranker_client import RerankerClient
 
 logger = logging.getLogger(__name__)
+
+# Rerank documents are bounded like the LLM prompt bodies (see MAX_POST_CHARS
+# in matomeru.llm): the sidecar's /v1/rerank fails with HTTP 500 when query +
+# document exceed its physical token batch size, so one very long thread or
+# abstract must not be able to fail the whole run. 6000 characters is roughly
+# 1500 tokens for typical English text — comfortably inside a 4096-token
+# batch even with the longest profile section as the query.
+MAX_RERANK_DOC_CHARS = 6000
+
+TRUNCATION_MARKER = " [truncated]"
+
+
+def _truncate_document(document: str) -> str:
+    """Cap a rerank document at ``MAX_RERANK_DOC_CHARS`` characters.
+
+    Text at or under the cap passes through unchanged; longer text is cut
+    with an explicit ``[truncated]`` marker, mirroring the LLM prompt caps.
+    """
+    if len(document) <= MAX_RERANK_DOC_CHARS:
+        return document
+    return document[:MAX_RERANK_DOC_CHARS] + TRUNCATION_MARKER
+
 
 _ItemT = TypeVar("_ItemT")
 
@@ -138,7 +166,7 @@ async def funnel_reddit_threads(
         return FunnelOutcome(kept=[], dropped=[], scored=[])
 
     logger.debug("funnel source=%s report_date=%s scoring %d document(s)", source, report_date, len(threads))
-    documents = [f"{thread.title}\n\n{thread.selftext}" for thread in threads]
+    documents = [_truncate_document(f"{thread.title}\n\n{thread.selftext}") for thread in threads]
     pairs = await client.rerank_sections_with_argmax(sections, documents)
     assert len(pairs) == len(threads), "reranker returned a score count mismatch"
 
@@ -201,7 +229,7 @@ async def funnel_arxiv_papers(
         return FunnelOutcome(kept=[], dropped=[], scored=[])
 
     logger.debug("funnel source=%s report_date=%s scoring %d document(s)", source, report_date, len(papers))
-    documents = [f"{paper.title}\n\n{paper.abstract}" for paper in papers]
+    documents = [_truncate_document(f"{paper.title}\n\n{paper.abstract}") for paper in papers]
     pairs = await client.rerank_sections_with_argmax(sections, documents)
     assert len(pairs) == len(papers), "reranker returned a score count mismatch"
 

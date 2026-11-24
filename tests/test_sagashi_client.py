@@ -230,9 +230,7 @@ class TestFetchRedditThreads:
         assert [len(c) for c in calls] == [FETCH_THREADS_CHUNK_SIZE, 5]
         assert [i for c in calls for i in c] == ids  # chunk order preserves input order
         assert [t.id for t in batch.threads] == ids  # merged in input order
-        assert [(e.index, e.item, e.error) for e in batch.errors] == [
-            (ids.index("t3_3"), "t3_3", "not found")
-        ]
+        assert [(e.index, e.item, e.error) for e in batch.errors] == [(ids.index("t3_3"), "t3_3", "not found")]
 
     async def test_chunk_failure_aborts_whole_fetch(self) -> None:
         def threads_impl(items: list[str], comment_count: int) -> dict[str, Any]:

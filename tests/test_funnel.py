@@ -6,7 +6,13 @@ from datetime import UTC, datetime
 
 import pytest
 
-from matomeru.funnel import FunnelOutcome, ScoredItem, funnel_arxiv_papers, funnel_reddit_threads
+from matomeru.funnel import (
+    MAX_RERANK_DOC_CHARS,
+    FunnelOutcome,
+    ScoredItem,
+    funnel_arxiv_papers,
+    funnel_reddit_threads,
+)
 from matomeru.models import ArxivPaper, RedditThread
 from matomeru.reranker_client import RerankerClient
 
@@ -340,3 +346,51 @@ class TestArxivFunnelScoring:
         assert stub.calls[0][1] == ["Title here\n\nAbstract text"]
         assert stub.calls[0][0] == SECTIONS
         assert [p.arxiv_id for p in outcome.kept] == ["2611.00001"]
+
+
+class TestDocumentTruncation:
+    """Rerank documents are bounded so one huge item cannot overflow the sidecar.
+
+    The reranker sidecar rejects a request whose query + document exceed its
+    physical batch size (HTTP 500); the funnel caps every document at
+    MAX_RERANK_DOC_CHARS so the run cannot be broken by thread size.
+    """
+
+    @pytest.mark.asyncio
+    async def test_long_reddit_document_is_truncated_with_marker(self) -> None:
+        long_selftext = "x" * (MAX_RERANK_DOC_CHARS + 5000)
+        threads = [make_thread(1), RedditThread(id="t3_2", title="Big post", selftext=long_selftext)]
+        _, stub = await run_funnel(threads, [[-1.0], [-2.0]])
+        assert isinstance(stub, StubRerankerClient)
+
+        documents = stub.calls[0][1]
+        # Short document passes through untouched.
+        assert documents[0] == "Post 1\n\n"
+        # Long document is capped, with the explicit marker appended.
+        assert len(documents[1]) == MAX_RERANK_DOC_CHARS + len(" [truncated]")
+        assert documents[1].startswith("Big post\n\n")
+        assert documents[1].endswith(" [truncated]")
+
+    @pytest.mark.asyncio
+    async def test_reddit_document_at_cap_is_not_truncated(self) -> None:
+        # The cap applies to the combined "title\n\nselftext" document, so the
+        # selftext is shortened by the title's length to land exactly at it.
+        exact_selftext = "x" * (MAX_RERANK_DOC_CHARS - len("Edge\n\n"))
+        thread = RedditThread(id="t3_1", title="Edge", selftext=exact_selftext)
+        _, stub = await run_funnel([thread], [[-1.0]])
+        assert isinstance(stub, StubRerankerClient)
+
+        # Exactly at the cap: no truncation, no marker.
+        assert stub.calls[0][1] == [f"Edge\n\n{exact_selftext}"]
+
+    @pytest.mark.asyncio
+    async def test_long_arxiv_document_is_truncated_with_marker(self) -> None:
+        paper = make_arxiv_paper(1)
+        paper.abstract = "y" * (MAX_RERANK_DOC_CHARS + 5000)
+        _, stub = await run_arxiv_funnel([paper], [[-1.0]], min_score=-6.0)
+        assert isinstance(stub, StubRerankerClient)
+
+        documents = stub.calls[0][1]
+        assert len(documents[0]) == MAX_RERANK_DOC_CHARS + len(" [truncated]")
+        assert documents[0].startswith("Paper 1\n\n")
+        assert documents[0].endswith(" [truncated]")
