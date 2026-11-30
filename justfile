@@ -29,3 +29,8 @@ test:
 # Install/update the locked Python environment.
 sync:
     uv sync --dev
+
+# Run the digest in dry-run mode: prints the window plan and preflight checks
+# without touching state (safe for local development).
+run:
+    uv run matomeru-reddit --dry-run
