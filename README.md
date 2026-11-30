@@ -209,3 +209,7 @@ The test suite currently contains **321 tests** and passes.
 - [Environment variable template](example.env)
 - [Reddit rate-limit research](docs/research/reddit-rate-limits.md)
 - [Reranker model research](docs/research/reranker-models.md)
+
+## 📄 License
+
+Licensed under the GNU Affero General Public License v3.0 — see [LICENSE](LICENSE).
