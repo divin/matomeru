@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -49,6 +49,17 @@ class AppConfig:
     reranker_reddit_top_x: int = 3
     reranker_arxiv_min_score: float = -6.0
     reranker_min_score: float | None = None
+    # Jobs defaults are literals (parsed values always override) because
+    # matomeru.jobs.config imports ConfigError from this module — importing
+    # its constants here would be a circular import. Keep in sync with
+    # jobs.config.DEFAULT_JOBS_MIN_SCORE / DEFAULT_LOCATION_PENALTY_FALLBACK.
+    jobs_sources: list = field(default_factory=list)
+    jobs_location_tiers: list = field(default_factory=list)
+    jobs_location_penalty_fallback: float = -1.0
+    jobs_cv_path: str = ""
+    jobs_profile_path: str = ""
+    reranker_jobs_min_score: float = -6.0
+    notes_jobs_folder: str = ""
 
 
 @dataclass
@@ -133,21 +144,33 @@ def load_app_config(path: str | None = None) -> AppConfig:
         )
     arxiv_category_terms = _parse_category_terms(arxiv.get("category_terms", {}))
 
+    # Extract optional jobs section. Lazy import to avoid a cycle:
+    # matomeru.jobs.config imports ConfigError from this module.
+    from matomeru.jobs.config import DEFAULT_JOBS_MIN_SCORE, parse_jobs_config
+
+    jobs_config = parse_jobs_config(data.get("jobs", {}))
+
     # Extract optional reranker section
     reranker = data.get("reranker", {})
     reranker_reddit_top_x = reranker.get("reddit_top_x", 3)
     reranker_arxiv_min_score = reranker.get("arxiv_min_score", -6.0)
     reranker_min_score = reranker.get("min_score")
+    reranker_jobs_min_score = reranker.get("jobs_min_score", DEFAULT_JOBS_MIN_SCORE)
     _validate_reranker(
         reranker_reddit_top_x,
         reranker_arxiv_min_score,
         reranker_min_score,
     )
+    if not isinstance(reranker_jobs_min_score, (int, float)) or isinstance(reranker_jobs_min_score, bool):
+        raise ConfigError(
+            f"Configuration file [reranker] 'jobs_min_score' must be a number, got: {reranker_jobs_min_score!r}"
+        )
 
     # Extract notes section
     notes = data.get("notes", {})
     notes_reddit_folder = notes.get("reddit_folder", "")
     notes_arxiv_folder = notes.get("arxiv_folder", "")
+    notes_jobs_folder = notes.get("jobs_folder", "")
 
     return AppConfig(
         config_path=str(config_file),
@@ -162,6 +185,13 @@ def load_app_config(path: str | None = None) -> AppConfig:
         reranker_reddit_top_x=reranker_reddit_top_x,
         reranker_arxiv_min_score=reranker_arxiv_min_score,
         reranker_min_score=reranker_min_score,
+        jobs_sources=jobs_config.sources,
+        jobs_location_tiers=jobs_config.location_tiers,
+        jobs_location_penalty_fallback=jobs_config.location_penalty_fallback,
+        jobs_cv_path=jobs_config.cv_path,
+        jobs_profile_path=jobs_config.profile_path,
+        reranker_jobs_min_score=float(reranker_jobs_min_score),
+        notes_jobs_folder=notes_jobs_folder,
         notes_reddit_folder=notes_reddit_folder,
         notes_arxiv_folder=notes_arxiv_folder,
     )

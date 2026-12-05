@@ -1,0 +1,390 @@
+"""Tests for the generic-HTML parsers (ESA, BWI, Tübingen, HIDA).
+
+Fixtures are fabricated but mirror the live markup shapes recorded during
+the 2026-12-03 recon. All HTTP runs through httpx.MockTransport.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date
+
+import httpx
+import pytest
+
+from matomeru.jobs.adapters.generic_html import (
+    GenericHtmlError,
+    UnknownParserError,
+    _extract_tag_block,
+    _parse_esa_date,
+    enrich_generic_postings,
+    fetch_generic_detail,
+    fetch_generic_listings,
+)
+from matomeru.jobs.config import JobsSource
+
+
+def run_listings(source: JobsSource, handler, **kwargs):  # type: ignore[no-untyped-def]
+    """Run fetch_generic_listings against a mock transport (sync helper)."""
+
+    async def _inner() -> list:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await fetch_generic_listings(source, client=client, **kwargs)
+
+    return asyncio.run(_inner())
+
+
+def run_detail(source: JobsSource, posting, handler):  # type: ignore[no-untyped-def]
+    """Run fetch_generic_detail against a mock transport (sync helper)."""
+
+    async def _inner():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await fetch_generic_detail(source, posting, client=client)
+
+    return asyncio.run(_inner())
+
+
+# ---------------------------------------------------------------------------
+# ESA
+# ---------------------------------------------------------------------------
+
+ESA_SOURCE = JobsSource(platform="generic-html", url="https://jobs.esa.int/search/", name="esa", parser="esa")
+
+_ESA_TILE = """
+<li class="job-tile job-id-1375226433 job-row-index-1" data-url="/job/Noordwijk-TT-Engineer/1375226433/">
+  <div class="job-tile-cell">
+    <span class="tiletitle"><a class="jobTitle-link x" href="/job/Noordwijk-TT-Engineer/1375226433/">
+      TT&amp;C Engineer</a></span>
+    <div class="section-field shifttype">
+      <span class="section-label y">Type of Appointment</span>
+      <div id="job-1375226433-desktop-section-shifttype-value">4 years</div>
+    </div>
+    <div class="section-field customfield5">
+      <span class="section-label y">Closing Date</span>
+      <div id="job-1375226433-desktop-section-customfield5-value">19 December 2026 23:59 CET</div>
+    </div>
+    <div class="section-field multilocation">
+      <span class="section-label y">Workplace</span>
+      <div id="job-1375226433-desktop-section-multilocation-value">Noordwijk, NL</div>
+    </div>
+  </div>
+</li>
+"""
+
+
+def _esa_listing_html(tiles: list[str]) -> str:
+    """Wrap tiles in a minimal search-result page."""
+    return f"<html><ul id='job-tile-list'>{''.join(tiles)}</ul></html>"
+
+
+class TestEsa:
+    """ESA tile parsing and detail extraction."""
+
+    def test_tiles_parsed(self) -> None:
+        """Title, ID, location, and closing date come from the tile fields."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=_esa_listing_html([_ESA_TILE]))
+
+        postings = run_listings(ESA_SOURCE, handler)
+        assert len(postings) == 1
+        p = postings[0]
+        assert p.id == "1375226433"
+        assert p.title == "TT&C Engineer"
+        assert p.location == "Noordwijk, NL"
+        assert p.closing_date == date(2026, 12, 19)
+        assert p.url == "https://jobs.esa.int/job/Noordwijk-TT-Engineer/1375226433/"
+        assert p.source == "esa"
+
+    def test_german_closing_date(self) -> None:
+        """German month names parse too."""
+        assert _parse_esa_date("19 Dezember 2026") == date(2026, 12, 19)
+        assert _parse_esa_date("continuous sourcing") is None
+
+    def test_detail_extracts_jobdescription(self) -> None:
+        """The jobdescription block is extracted with nested divs intact."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            html = (
+                "<html><body>"
+                '<div class="jobdescription"><p>Outer</p><div class="nested"><p>Nested</p></div></div>'
+                '<div class="after-block">must not appear</div>'
+                "</body></html>"
+            )
+            return httpx.Response(200, text=html)
+
+        from matomeru.jobs.models import JobPosting
+
+        posting = JobPosting(id="1375226433", title="TT&C Engineer", source="esa", url=ESA_SOURCE.url)
+        enriched = run_detail(ESA_SOURCE, posting, handler)
+        assert "Outer" in enriched.description
+        assert "Nested" in enriched.description
+        assert "must not appear" not in enriched.description
+
+
+# ---------------------------------------------------------------------------
+# BWI
+# ---------------------------------------------------------------------------
+
+BWI_SOURCE = JobsSource(
+    platform="generic-html", url="https://www.bwi.de/karriere/stellenangebote", name="bwi", parser="bwi"
+)
+
+
+def _bwi_teaser(slug: str, title: str, location: str) -> str:
+    """A BWI jobTeaser anchor."""
+    return (
+        f'<a class="jobTeaserLink" href="/karriere/stellenangebote/job/{slug}">'
+        f'<div class="jobTeaserBody"><div class="jobTeaserTitle h">{title}</div>'
+        f"<div>{location}</div><div>Division X</div></div></a>"
+    )
+
+
+class TestBwi:
+    """BWI teaser parsing and detail extraction."""
+
+    def test_teasers_parsed(self) -> None:
+        """Title, location line, and slug-tail numeric ID are extracted."""
+        html = (
+            "<html><body>"
+            + _bwi_teaser(
+                "associate-it-project-director-m-w-d-71923", "Associate IT Project Director (m/w/d)", "Bundesweit"
+            )
+            + _bwi_teaser(
+                "application-engineer-etl-dwh-m-w-d-68316", "Application Engineer ETL & DWH (m/w/d)", "München"
+            )
+            + "</body></html>"
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=html)
+
+        postings = run_listings(BWI_SOURCE, handler)
+        assert len(postings) == 2
+        assert postings[0].id == "71923"
+        assert postings[0].title == "Associate IT Project Director (m/w/d)"
+        assert postings[0].location == "Bundesweit"
+        assert (
+            postings[0].url
+            == "https://www.bwi.de/karriere/stellenangebote/job/associate-it-project-director-m-w-d-71923"
+        )
+
+    def test_detail_extracts_main(self) -> None:
+        """The <main> block becomes the description."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            html = (
+                "<html><body><nav>menu junk</nav>"
+                "<main><h1>Application Engineer</h1><h2>Aufgaben</h2><ul><li>ETL</li></ul></main>"
+                "<footer>footer junk</footer></body></html>"
+            )
+            return httpx.Response(200, text=html)
+
+        from matomeru.jobs.models import JobPosting
+
+        posting = JobPosting(id="68316", title="T", source="bwi", url=BWI_SOURCE.url)
+        enriched = run_detail(BWI_SOURCE, posting, handler)
+        assert "Application Engineer" in enriched.description
+        assert "menu junk" not in enriched.description
+        assert "footer junk" not in enriched.description
+
+
+# ---------------------------------------------------------------------------
+# Tübingen
+# ---------------------------------------------------------------------------
+
+TUE_SOURCE = JobsSource(
+    platform="generic-html",
+    url="https://uni-tuebingen.de/en/open-positions/",
+    name="tuebingen",
+    parser="tuebingen",
+)
+
+_TUE_HTML = """
+<html><body>
+<h6><a href="#704482panel-0-pc">Postdoc Position A (E13 TV-L, 100%)</a></h6>
+<div class="collapse" id="704482panel-0-pc"><div class="ut-panel__body">
+<h2>Postdoc Position A (E13 TV-L, 100%)</h2>
+<p>Your tasks: ML for scientific data.</p>
+</div></div>
+<h6><a href="#704482panel-1-pc">HPC Systems Engineer – ML Infrastructure (m/f/d)</a></h6>
+<div class="collapse" id="704482panel-1-pc"><div class="ut-panel__body">
+<h2>HPC Systems Engineer</h2>
+<p>Your tasks: GPU cluster operations.</p>
+</div></div>
+</body></html>
+"""
+
+
+class TestTuebingen:
+    """Tübingen panel parsing."""
+
+    def test_panels_parsed(self) -> None:
+        """Each panel yields a posting with full body text as description."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=_TUE_HTML)
+
+        postings = run_listings(TUE_SOURCE, handler)
+        assert len(postings) == 2
+        by_id = {p.id: p for p in postings}
+        p0 = by_id["704482panel-0-pc"]
+        assert p0.title == "Postdoc Position A (E13 TV-L, 100%)"
+        assert p0.location == "Tübingen"
+        assert "ML for scientific data" in p0.description
+        assert p0.description != by_id["704482panel-1-pc"].description
+
+
+# ---------------------------------------------------------------------------
+# HIDA
+# ---------------------------------------------------------------------------
+
+HIDA_SOURCE = JobsSource(
+    platform="generic-html",
+    url="https://www.helmholtz-hida.de/jobboerse/data-science-jobboerse/",
+    name="hida",
+    parser="hida",
+)
+
+
+def _hida_entry(
+    title: str, center: str, location: str, href: str, category: str = "Scientific / postdoctoral posts"
+) -> str:
+    """A HIDA entry anchor: category, title, center, location as child chunks."""
+    return f'<a href="{href}"><span>{category}:</span><b>{title}</b><div>{center}</div><div>{location}</div></a>'
+
+
+def _hida_page(entries: list[str], next_pages: list[int] | tuple[int, ...] = ()) -> str:
+    """A HIDA listing page with optional pagination links."""
+    links = "".join(
+        f'<a href="/jobboerse/data-science-jobboerse/?tx_dreipchelmholtzjobs_job%5BcurrentPage%5D={n}">n</a>'
+        for n in next_pages
+    )
+    return f"<html><body>{''.join(entries)}{links}</body></html>"
+
+
+class TestHida:
+    """HIDA entry parsing and pagination."""
+
+    def test_entries_parsed(self) -> None:
+        """Category/title/center/location split; location is the trailing chunk."""
+        html = _hida_page(
+            [
+                _hida_entry("Postdoc Neural Mechanisms", "DZNE", "Magdeburg", "https://jobs.dzne.de/en/p/x/101700"),
+                _hida_entry(
+                    "PhD Student Flow", "HZDR", "Dresden", "https://www.hzdr.de/job2320", category="PHD Thesis"
+                ),
+            ]
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=html)
+
+        postings = run_listings(HIDA_SOURCE, handler)
+        assert len(postings) == 2
+        assert postings[0].id == "https://jobs.dzne.de/en/p/x/101700"
+        assert postings[0].location == "Magdeburg"
+        assert "Postdoc Neural Mechanisms" in postings[0].description
+        assert postings[1].location == "Dresden"
+
+    def test_internal_links_and_nav_skipped(self) -> None:
+        """Internal helmholtz-hida.de links and non-category anchors are ignored."""
+        html = (
+            "<html><body>"
+            '<a href="/jobboerse/data-science-jobboerse/">Jobbörse</a>'
+            '<a href="https://www.helmholtz-hida.de/en/">HIDA</a>'
+            '<a href="https://example.com/about"><span>About:</span><b>us</b></a>'
+            + _hida_entry("Postdoc X", "DESY", "Hamburg", "https://desy.de/karriere/329511")
+            + "</body></html>"
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=html)
+
+        postings = run_listings(HIDA_SOURCE, handler)
+        assert len(postings) == 1
+        assert postings[0].id == "https://desy.de/karriere/329511"
+
+    def test_pagination_followed(self) -> None:
+        """Pagination hrefs from page 1 are fetched and merged."""
+        page1 = _hida_page([_hida_entry("Postdoc A", "DESY", "Hamburg", "https://desy.de/a")], next_pages=[2, 3])
+        page2 = _hida_page([_hida_entry("Postdoc B", "FZJ", "Jülich", "https://fz-juelich.de/b")], next_pages=[3])
+        page3 = _hida_page([_hida_entry("Postdoc C", "MDC", "Berlin", "https://mdc-berlin.de/c")])
+
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            seen.append(url)
+            if "currentPage%5D=2" in url:
+                return httpx.Response(200, text=page2)
+            if "currentPage%5D=3" in url:
+                return httpx.Response(200, text=page3)
+            return httpx.Response(200, text=page1)
+
+        postings = run_listings(HIDA_SOURCE, handler)
+        assert len(postings) == 3
+        assert len(seen) == 3
+
+    def test_max_pages_guard(self) -> None:
+        """Pagination beyond max_pages is truncated, not fatal."""
+        page1 = _hida_page(
+            [_hida_entry("Postdoc A", "DESY", "Hamburg", "https://desy.de/a")],
+            next_pages=list(range(2, 12)),
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=page1)
+
+        postings = run_listings(HIDA_SOURCE, handler, max_pages=3)
+        assert len(postings) == 1
+
+
+# ---------------------------------------------------------------------------
+# Shared behavior
+# ---------------------------------------------------------------------------
+
+
+class TestGenericShared:
+    """Shared adapter behavior."""
+
+    def test_unknown_parser_rejected(self) -> None:
+        """A parser name with no implementation is a clear error."""
+        source = JobsSource(platform="generic-html", url="https://x.example.com", parser="nope")
+        with pytest.raises(UnknownParserError, match="nope"):
+            run_listings(source, lambda r: httpx.Response(200, text=""))
+
+    def test_detail_stage_requires_parser_with_details(self) -> None:
+        """Enrichment is a no-op for parsers that carry full listing text."""
+
+        async def _inner():
+            from matomeru.jobs.models import JobPosting
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda r: httpx.Response(200, text=""))
+            ) as client:
+                return await enrich_generic_postings(
+                    TUE_SOURCE,
+                    [JobPosting(id="x", title="t", source="tuebingen", url=TUE_SOURCE.url)],
+                    client=client,
+                )
+
+        postings = asyncio.run(_inner())
+        assert postings[0].description == ""
+
+    def test_http_error_raises(self) -> None:
+        """A non-200 listing response is a GenericHtmlError."""
+        with pytest.raises(GenericHtmlError, match="500"):
+            run_listings(ESA_SOURCE, lambda r: httpx.Response(500, text="err"))
+
+    def test_extract_tag_block_balances_nested_tags(self) -> None:
+        """Nested same-tag elements do not end the block early."""
+        html = '<div class="outer"><div class="inner">x</div>after-inner</div>after-outer'
+        block = _extract_tag_block(html, "div", "outer")
+        assert block is not None
+        assert "after-inner" in block
+        assert "after-outer" not in block
+
+    def test_extract_tag_block_missing(self) -> None:
+        """No matching block returns None."""
+        assert _extract_tag_block("<p>nothing</p>", "main") is None

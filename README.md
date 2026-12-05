@@ -1,6 +1,6 @@
 # Matomeru 📰
 
-**Matomeru (まとめる, “to bring together / organize”) is a cron-driven, self-hostable digest generator for Reddit and arXiv.** Every day it collects the posts and papers from a rolling 24-hour window, summarizes them against your personal Markdown interest profile using a local LLM, emails the result, and files one dated note per source into your notes vault. It is not a service: two standalone CLI commands, no Docker, built to be invoked by cron.
+**Matomeru (まとめる, “to bring together / organize”) is a cron-driven, self-hostable digest generator for Reddit, arXiv, and job postings.** Every day it collects the posts, papers, and job openings that match your personal interest profile and CV, summarizes them using a local LLM, emails the result, and files one dated note per source into your notes vault. It is not a service: three standalone CLI commands, no Docker, built to be invoked by cron.
 
 AI tools were used during development.
 
@@ -14,27 +14,42 @@ Feed readers show you everything; Matomeru reads for you. The interest profile a
 flowchart LR
     cron[Cron] --> R[matomeru-reddit]
     cron --> A[matomeru-arxiv]
+    cron --> J[matomeru-jobs]
     R -->|top posts + threads| S[Sagashi MCP]
     A -->|new papers| X[arXiv RSS feeds]
+    J -->|new/changed postings| P2[Platform adapters<br/>Workday · SF-RSS · HTML]
     S --> L[Local LLM via pydantic-ai]
     X --> L
     P[Interest profile<br/>matomeru.toml sections] -. embedded in every prompt .-> L
+    CV[Jobs profile + CV<br/>YAML files] -. reranker queries + prompt .-> J
     L --> T[Deterministic digest templates]
     T --> M[SMTP email]
     T --> N[Notes MCP dated note]
     T --> DB[(SQLite state)]
 ```
 
-Two sources, two commands, each with its own digest, email, and notes folder:
+Three sources, three commands, each with its own digest, email, and notes folder:
 
 - `uv run matomeru-reddit` collects the configured top posts from selected subreddits and fetches their threads and top comments through the Sagashi MCP server. When a reranker endpoint is configured (`RERANKER_URL`), every collected thread is scored against each profile section in one batched request and only the top `reddit_top_x` threads per subreddit are summarized; each kept post is summarized with its discussion, explaining its relevance to the profile. Without the reranker, all collected threads are summarized.
 - `uv run matomeru-arxiv` queries the per-category arXiv RSS announcement feeds for new papers in configured categories and abstract search terms. When a reranker is configured, LLM screening is replaced by deterministic threshold selection — every paper scoring at least `arxiv_min_score` is summarized, and no screening LLM calls are made. Without the reranker, each abstract is screened against the profile by the LLM and only the relevant papers are summarized.
+- `uv run matomeru-jobs` scans each configured careers site via a platform adapter (Workday JSON API, SuccessFactors RSS feeds, or per-site HTML parsers), classifies postings as new/changed against the SQLite dedup index, drops blocklisted ones, scores every candidate against your CV and jobs profile with the reranker (location tiers apply a soft penalty), and summarizes the survivors. Unlike the other two sources there is **no rolling window**: the unit of novelty is a job ID not seen before, and the jobs feature **requires** the reranker — without `RERANKER_URL` the run fails closed. Use `matomeru-jobs probe <url>` to check whether a careers URL is supported and get a ready-to-paste config snippet.
 
 **The determinism principle.** Configuration owns everything structural: paths, folders, recipients, window boundaries, and the digest layout — templates live in code, not in the model. The LLM only fills text slots via structured output: `summary` and `why_relevant` for each Reddit thread, `summary` and `why_relevant` for each included arXiv paper, and the `include`/`reason` screening decision for arXiv papers. The agent registers no tools and never receives authority to act; prompt content is embedded purely as data with fixed truncation caps.
 
 With the reranker configured, this principle extends from structure to **selection**: which threads and papers enter the digest is decided by code from reranker scores (top-X per subreddit for Reddit, score threshold for arXiv), not by the model. The LLM keeps its generation-only role of slot-filling the summaries of the selected items.
 
 **Conservative exclusion.** arXiv screening prompts instruct the model to decide `include=false` when uncertain, and a screening call that *fails* (model or transport error) is also treated as excluded — a paper is left out rather than guessed into the digest. A Reddit thread whose summarization fails is likewise excluded and recorded in the digest's Errors section.
+
+### The jobs source
+
+`matomeru-jobs` works differently from the other two sources in four ways:
+
+- **No rolling window.** Each run scans every configured careers site's current catalog and classifies postings against a SQLite dedup index: **new** (job ID never seen), **changed** (description hash differs — feed-based platforms only), or **unchanged** (refreshes `last_seen`, excluded from the digest). State advances only for postings whose processing finished, so a posting that failed mid-pipeline is retried next run.
+- **Platform adapters.** Supported: Workday (`platform = "workday"` — the JSON API plus JSON-LD detail pages; auto-detected by `matomeru-jobs probe`), SuccessFactors RSS (`platform = "successfactors-rss"` — per-keyword RSS feeds, full descriptions in-feed; known hosts auto-detected), and per-site HTML parsers (`platform = "generic-html"` with `parser = "esa" | "bwi" | "tuebingen" | "hida"`). Cornerstone/CSOD sites (e.g. OHB) are recognized by probe but **not supported**. Known limitations: SuccessFactors feeds expose each keyword's top ~20 postings (no pagination); HIDA's pagination is unreachable over plain HTTP (server redirects page ≥ 2 back to page 1), so it contributes page-1 entries only; for detail-based platforms (workday/esa/bwi) existing postings are treated as unchanged without re-fetching, so edits to already-seen postings are not detected there.
+- **Hard filters before scoring.** Each source can carry a keyword `blocklist` (a code-level default covers working students, internships/traineeships, sales/advisory, people management, uniformed service; management keywords match titles only). Blocklist hits are logged by ID and keyword, never silently dropped.
+- **Deterministic selection with soft location ordering.** The reranker scores every surviving candidate against your flattened CV and the `goals` section of your jobs profile (see `[[jobs.*]]` config — `preferences` and `exclusions` inform the LLM prompt but deliberately never serve as positive scoring queries, since prose about wanted/unwanted roles would rank lookalike postings highest); the posting's max score gets a **location tier penalty** added before the `jobs_min_score` threshold. Tiers order without excluding: a strongly-fitting posting anywhere still passes if its raw score beats the penalty. The winning section is recorded in `rerank_scores` for calibration.
+
+First run: add sources with `uv run matomeru-jobs probe <careers-url>` (prints a ready-to-paste `[[jobs.sources]]` snippet, never writes config), create the jobs profile YAML and a rendercv-format CV, wire `profile.cv_path` / `profile.profile_path`, and run `uv run matomeru-jobs --dry-run` to validate. The first run classifies the whole current catalog as new; later runs only see genuinely new or changed postings.
 
 ## ⚡ Performance
 
@@ -106,7 +121,7 @@ All variables are loaded from `.env` in the working directory (via `python-doten
 | `SMTP_FROM` | required | — | Sender address (`From` header and envelope sender). |
 | `SMTP_TO` | required | — | Comma-separated recipient addresses. |
 | `TZ` | required | — | IANA timezone name (e.g. `Europe/Berlin`) used for the report date and local display. |
-| `RERANKER_URL` | optional | unset | Full URL of the reranker sidecar's `/v1/rerank` endpoint. **Off-switch:** when unset, the reranker funnel is disabled and behavior is identical to v1 (all Reddit threads summarized; arXiv uses LLM screening). |
+| `RERANKER_URL` | optional | unset | Full URL of the reranker sidecar's `/v1/rerank` endpoint. **Off-switch:** when unset, the reranker funnel is disabled — Reddit summarizes all threads and arXiv uses LLM screening (identical to v1). **The jobs source has no LLM-screening fallback: without `RERANKER_URL` a `matomeru-jobs` run fails closed (exit 1).** |
 | `RERANKER_TOKEN` | optional | none | Bearer token sent as `Authorization: Bearer …` to the reranker. |
 | `MATOMERU_STATE_DB` | optional | `~/.local/state/matomeru/state.sqlite3` | Path to the SQLite state database. |
 | `MATOMERU_LOG_LEVEL` | optional | `INFO` | Log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`); invalid values fall back to `INFO` with a warning. |
@@ -129,6 +144,19 @@ All variables are loaded from `.env` in the working directory (via `python-doten
 | `[reranker]` | `reddit_top_x` | optional | `3` | Threads kept per subreddit for summarization when the reranker is configured (capped by what was collected). |
 | `[reranker]` | `arxiv_min_score` | optional | `-6.0` | Minimum reranker score (raw logit space) for an arXiv paper to be included when the reranker is configured. |
 | `[reranker]` | `min_score` | optional | off | Optional global minimum-score floor applied after top-X selection; leave unset to disable. |
+| `[reranker]` | `jobs_min_score` | optional | `-6.0` | Minimum adjusted reranker score (raw logit space, after the location penalty) for a job posting to be included. Calibrate from logged `rerank_scores` after the first live runs. |
+| `[notes]` | `jobs_folder` | optional | empty | Vault folder for jobs notes; empty disables notes delivery for jobs. |
+| `[jobs]` | `cv_path` | required with sources | empty | Path to a rendercv-format CV YAML (flattened to text at load time; used as a reranker query and in the LLM prompt). |
+| `[jobs]` | `profile_path` | required with sources | empty | Path to the jobs profile YAML with named `goals` / `preferences` / `exclusions` sections (any non-empty subset; unknown names are a `ConfigError`). |
+| `[jobs]` | `location_penalty_fallback` | optional | `-1.0` | Penalty applied to a posting whose location matches no tier. |
+| `[[jobs.location_tiers]]` | `pattern` / `penalty` | optional | — | Location tier: first pattern whose case-insensitive substring appears in the posting's location wins; its penalty is added to the reranker score before the threshold (soft ordering, not a filter). |
+| `[[jobs.sources]]` | `platform` | required | — | One of `workday`, `successfactors-rss`, `generic-html`. |
+| `[[jobs.sources]]` | `url` | required | — | Careers site URL (Workday tenant/site and RSS feed paths are derived from it). |
+| `[[jobs.sources]]` | `name` | optional | `platform:host` | Stable label used in digests and as the state key. |
+| `[[jobs.sources]]` | `keywords` | optional | `[]` | Server-side search terms (SuccessFactors RSS feeds, Workday `searchText`); empty means the full catalog. |
+| `[[jobs.sources]]` | `locale` | optional | empty | Locale param for SuccessFactors RSS feeds (e.g. `de_DE`). |
+| `[[jobs.sources]]` | `parser` | required for generic-html | empty | Per-site parser name: `esa`, `bwi`, `tuebingen`, or `hida`. |
+| `[[jobs.sources]]` | `blocklist` | optional | code default | Keyword list applied before reranking; explicitly empty disables filtering for that source. Management titles ("Head of", "Director", …) match the posting title only; other keywords match title + description. |
 
 Notes on the arXiv section:
 
@@ -148,6 +176,7 @@ Run each command from cron, logging output to files:
 # m  h  dom mon dow  command
 30 7  *   *   *   cd /opt/matomeru && uv run matomeru-reddit >> /var/log/matomeru/reddit.log 2>&1
 45 7  *   *   *   cd /opt/matomeru && uv run matomeru-arxiv  >> /var/log/matomeru/arxiv.log 2>&1
+00 8  *   *   *   cd /opt/matomeru && uv run matomeru-jobs   >> /var/log/matomeru/jobs.log 2>&1
 ```
 
 Timezone notes:
@@ -209,6 +238,7 @@ The test suite currently contains **321 tests** and passes.
 - [Environment variable template](example.env)
 - [Reddit rate-limit research](docs/research/reddit-rate-limits.md)
 - [Reranker model research](docs/research/reranker-models.md)
+- [Job source feasibility research](docs/research/job-sources-feasibility.md)
 
 ## 📄 License
 

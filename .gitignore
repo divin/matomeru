@@ -20,3 +20,6 @@ PLAN.md
 # Local state database
 *.sqlite3
 *.sqlite3-*
+
+# Personal profile data (CV, jobs profile)
+profile/

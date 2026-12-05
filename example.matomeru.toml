@@ -81,8 +81,72 @@ arxiv_min_score = -6.0
 # (default: off). Leave commented out until score distributions are known.
 # min_score = -8.0
 
+# Minimum adjusted reranker score for a job posting to be included
+# (raw logit space, after the location penalty; default: -6.0).
+# Calibrate from logged rerank_scores after the first live runs.
+# jobs_min_score = -6.0
+
 [notes]
 # Notes MCP folder paths (create these in your Notes vault, or let
 # Matomeru create them; empty disables notes delivery for that source)
 reddit_folder = "Matomeru/Reddit"
 arxiv_folder = "Matomeru/arXiv"
+jobs_folder = "Matomeru/Jobs"
+
+# ---------------------------------------------------------------------------
+# Jobs source (optional). Without a [jobs] table with at least one source,
+# matomeru-jobs is disabled entirely.
+#
+# Two personal files are required (keep them out of git!):
+#   - a rendercv-format CV YAML (flattened to text at load time), and
+#   - a jobs profile YAML with named sections: goals / preferences /
+#     exclusions (any non-empty subset; unknown names are a ConfigError).
+#
+# Discover sources with: uv run matomeru-jobs probe <careers-url>
+# Supported platforms: workday, successfactors-rss, generic-html
+# (generic-html parsers: esa, bwi, tuebingen, hida).
+
+[jobs]
+cv_path = "profile/cv.yaml"            # rendercv CV file (not committed)
+profile_path = "profile/jobs.yaml"     # goals/preferences/exclusions file
+# location_penalty_fallback = -1.0
+
+# Location ordering (soft): the penalty is added to the reranker score
+# before the threshold. First matching tier wins; unmatched locations get
+# location_penalty_fallback. A high raw score still beats a penalty.
+[[jobs.location_tiers]]
+pattern = "Your City"
+penalty = 0.0
+
+[[jobs.location_tiers]]
+pattern = "Your Region"
+penalty = -0.5
+
+[[jobs.location_tiers]]
+pattern = "Your Country"
+penalty = -1.0
+
+# Each source may override 'blocklist' with its own keyword list
+# (explicitly empty disables filtering). Without the key, a code-level
+# default applies (working students, internships, sales/advisory, people
+# management, uniformed service; management titles match the posting
+# title only).
+
+[[jobs.sources]]
+platform = "workday"
+name = "example-workday"
+url = "https://example.wd3.myworkdayjobs.com/en-US/Example"
+# keywords = ["data", "machine learning"]   # empty = full catalog
+
+[[jobs.sources]]
+platform = "successfactors-rss"
+name = "example-sf"
+url = "https://jobs.example.com"
+keywords = ["Data Science"]
+locale = "de_DE"
+
+[[jobs.sources]]
+platform = "generic-html"
+name = "esa"
+url = "https://jobs.esa.int/search/?createNewAlert=false&q=&locationsearch="
+parser = "esa"

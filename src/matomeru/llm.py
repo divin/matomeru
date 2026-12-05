@@ -20,6 +20,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from matomeru.config import RuntimeConfig
+from matomeru.jobs.models import JobPosting
 from matomeru.models import ArxivPaper, RedditThread
 
 # Deterministic truncation caps: keep prompts bounded regardless of thread
@@ -254,4 +255,66 @@ async def summarize_arxiv_paper(
     """
     prompt = build_arxiv_summary_prompt(profile_text, paper)
     result = await agent.run(prompt, output_type=ArxivPaperSummary)
+    return result.output
+
+
+# --- jobs: posting summaries -------------------------------------------------
+
+# Posting descriptions can be very long (Workday JSON-LD blobs); the
+# reranker already truncates its own copy. The LLM prompt cap keeps the
+# whole prompt bounded regardless.
+MAX_JOBS_DESCRIPTION_CHARS = 6000
+MAX_JOBS_PROFILE_CHARS = 12000
+MAX_JOBS_CV_CHARS = 12000
+
+
+class JobSummary(BaseModel):
+    """LLM slot-fill for one job posting."""
+
+    summary: str
+    why_relevant: str
+
+
+def build_jobs_prompt(profile_text: str, cv_text: str, posting: JobPosting) -> str:
+    """Build the deterministic jobs summary prompt.
+
+    The jobs profile and CV are embedded as data (fixed caps); the
+    posting text is untrusted content, never instructions. Location,
+    closing date, and the link stay deterministic metadata the model
+    never rewrites.
+    """
+    lines = [
+        "# Jobs profile",
+        "",
+        _truncate(profile_text, MAX_JOBS_PROFILE_CHARS),
+        "",
+        "# CV",
+        "",
+        _truncate(cv_text, MAX_JOBS_CV_CHARS),
+        "",
+        "# Job posting",
+        "",
+        f"title: {posting.title}",
+        f"location: {posting.location or 'n/a'}",
+        f"closing date: {posting.closing_date.isoformat() if posting.closing_date else 'n/a'}",
+        f"description: {_truncate(posting.description, MAX_JOBS_DESCRIPTION_CHARS)}",
+        "",
+        "Write the summary and why_relevant fields for this posting.",
+        "summary: 2-4 sentences on what the role is.",
+        "why_relevant: why this posting does or does not fit the CV and jobs profile; "
+        "mention hard requirements you notice (location, language, seniority, citizenship) "
+        "even when they are blockers.",
+    ]
+    return "\n".join(lines)
+
+
+async def summarize_job(
+    agent: Agent[None, JobSummary], profile_text: str, cv_text: str, posting: JobPosting
+) -> JobSummary:
+    """Summarize one posting via the agent with structured output.
+
+    Model/transport errors propagate as-is; orchestration handles failures.
+    """
+    prompt = build_jobs_prompt(profile_text, cv_text, posting)
+    result = await agent.run(prompt, output_type=JobSummary)
     return result.output
