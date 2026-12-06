@@ -18,7 +18,8 @@ def _collection_line(counts: dict[str, int]) -> str:
     """Header line: deterministic counts only, no excluded item names."""
     return (
         f"Collected {counts['collected']} postings across {counts['sources']} source(s), "
-        f"{counts['candidates']} new/changed, kept {counts['kept']}."
+        f"{counts['candidates']} new/changed, ranked {counts['ranked']}, "
+        f"kept {counts['kept']} after fit screening."
     )
 
 

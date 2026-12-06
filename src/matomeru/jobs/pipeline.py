@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from matomeru.config import AppConfig, RuntimeConfig
 from matomeru.jobs.adapters import enrich_postings, fetch_listings, needs_detail_fetch
@@ -37,12 +37,15 @@ from matomeru.jobs.funnel import apply_jobs_blocklist, funnel_jobs_postings
 from matomeru.jobs.models import JobPosting
 from matomeru.jobs.profile import load_cv_markdown, load_jobs_profile
 from matomeru.jobs.state import JobsStateRow, description_hash, load_jobs_index, upsert_jobs
-from matomeru.llm import Agent, JobSummary, make_agent, summarize_job
+from matomeru.llm import Agent, JobSummary, make_agent, screen_job, summarize_job
 from matomeru.mail import MailError, build_digest_message, digest_subject, send_mail
 from matomeru.notes import NotesClientError, NotesMcpClient, build_note_path
 from matomeru.reranker_client import RerankerClient, RerankerClientError
 from matomeru.state import begin_run, complete_run, fail_run, mark_delivery, record_rerank_scores
 from matomeru.window import compute_run_window
+
+if TYPE_CHECKING:
+    from matomeru.llm import JobFitDecision
 
 logger = logging.getLogger(__name__)
 
@@ -230,8 +233,42 @@ async def run_jobs_pipeline(
             fail_run(runtime.state_db_path, JOBS_RUN_SOURCE, report_date_str)
             return 1
 
-    # --- LLM summaries (sequential, per-item isolation) ----------------------
+    # --- LLM fit screening (sequential; conservative exclusion) ---------------
+    # The reranker measures similarity, not eligibility — the smoke runs put
+    # lookalike postings (cross-lingual factory roles, location matches) above
+    # the threshold. The screening call judges actual fit; fits=false OR a
+    # failed call excludes the posting (log-only, like arXiv screening; not a
+    # partial-run condition). Excluded postings advance state: re-screening
+    # them tomorrow would produce the same verdict.
+    screened: list[JobPosting] = []
+    screened_labels: dict[str, list[JobPosting]] = {}
     for posting in kept_postings:
+        try:
+            decision = await screen_job(cast("Agent[None, JobFitDecision]", agent), jobs_profile_text, cv_text, posting)
+        except Exception as e:
+            logger.warning(
+                "Job screening failed for %s (%s): %s — conservative exclusion",
+                posting.source,
+                posting.id,
+                e,
+            )
+            screened_labels.setdefault(posting.source, []).append(posting)
+            continue
+        if not decision.fits:
+            logger.info(
+                "jobs screening excluded %s (%s): %s",
+                posting.source,
+                posting.id,
+                decision.reason,
+            )
+            screened_labels.setdefault(posting.source, []).append(posting)
+            continue
+        screened.append(posting)
+    for label, postings in screened_labels.items():
+        upsert_buffer.append((label, postings))
+
+    # --- LLM summaries (sequential, per-item isolation) ----------------------
+    for posting in screened:
         try:
             summary = await summarize_job(agent, jobs_profile_text, cv_text, posting)
             kept.append((posting, summary.summary, summary.why_relevant))
@@ -240,7 +277,7 @@ async def run_jobs_pipeline(
             errors.append(f"{posting.source}/{posting.id}: summary failed ({type(e).__name__})")
             partial = True
             # Posting NOT upserted: retried next run.
-    # Summarized postings and rerank-dropped postings advance state.
+    # Summarized postings advance state (screened + rerank-dropped already did).
     summarized_labels: dict[str, list[JobPosting]] = {}
     for posting, _s, _w in kept:
         summarized_labels.setdefault(posting.source, []).append(posting)
@@ -252,6 +289,7 @@ async def run_jobs_pipeline(
         "collected": sum(r.collected for r in source_results),
         "sources": len([r for r in source_results if r.error is None]),
         "candidates": len(candidates),
+        "ranked": len(kept_postings),
         "kept": len(kept),
     }
     body = render_jobs_digest(window.report_date, kept, counts, errors)

@@ -318,3 +318,61 @@ async def summarize_job(
     prompt = build_jobs_prompt(profile_text, cv_text, posting)
     result = await agent.run(prompt, output_type=JobSummary)
     return result.output
+
+
+class JobFitDecision(BaseModel):
+    """LLM screening decision for one reranker-surviving job posting.
+
+    Conservative exclusion, like the arXiv screening stage: a posting is
+    summarized only when ``fits`` is True; an uncertain or failed call
+    excludes the posting.
+    """
+
+    fits: bool
+    reason: str
+
+
+def build_jobs_screening_prompt(profile_text: str, cv_text: str, posting: JobPosting) -> str:
+    """Build the deterministic jobs fit-screening prompt.
+
+    Same data as the summary prompt, but the question is eligibility, not
+    description: does this posting genuinely fit the CV and goals — role
+    content, seniority, language, and realistic location — rather than
+    merely resemble the profile in keywords?
+    """
+    lines = [
+        "# Jobs profile",
+        "",
+        _truncate(profile_text, MAX_JOBS_PROFILE_CHARS),
+        "",
+        "# CV",
+        "",
+        _truncate(cv_text, MAX_JOBS_CV_CHARS),
+        "",
+        "# Job posting",
+        "",
+        f"title: {posting.title}",
+        f"location: {posting.location or 'n/a'}",
+        f"closing date: {posting.closing_date.isoformat() if posting.closing_date else 'n/a'}",
+        f"description: {_truncate(posting.description, MAX_JOBS_DESCRIPTION_CHARS)}",
+        "",
+        "Decide whether this posting genuinely fits the CV and jobs profile:",
+        "role content and direction, seniority, required language, and whether",
+        "the location is realistically workable. Resembling profile keywords is",
+        "not enough — judge the actual fit. When uncertain, decide fits=false.",
+        "reason: one or two sentences, concrete about the decisive factors.",
+    ]
+    return "\n".join(lines)
+
+
+async def screen_job(
+    agent: Agent[None, JobFitDecision], profile_text: str, cv_text: str, posting: JobPosting
+) -> JobFitDecision:
+    """Screen one posting via the agent with structured output.
+
+    Model/transport errors propagate as-is; orchestration treats them as
+    conservative exclusion.
+    """
+    prompt = build_jobs_screening_prompt(profile_text, cv_text, posting)
+    result = await agent.run(prompt, output_type=JobFitDecision)
+    return result.output

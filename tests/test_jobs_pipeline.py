@@ -18,7 +18,7 @@ from matomeru.jobs.adapters.workday import WorkdayError
 from matomeru.jobs.digest import render_jobs_digest  # noqa: F401 (import guard)
 from matomeru.jobs.models import JobPosting
 from matomeru.jobs.state import description_hash, load_jobs_index
-from matomeru.llm import JobSummary
+from matomeru.llm import JobFitDecision, JobSummary
 
 
 def make_runtime(tmp_path: Path, *, reranker_url: str | None = "http://reranker.invalid") -> RuntimeConfig:
@@ -134,9 +134,15 @@ def stub_delivery(monkeypatch: pytest.MonkeyPatch, *, fail_mail: bool = False) -
     async def fake_summarize(agent, profile_text, cv_text, posting):  # type: ignore[no-untyped-def]
         return JobSummary(summary=f"Summary of {posting.id}", why_relevant=f"Why {posting.id}")
 
+    async def fake_screen(agent, profile_text, cv_text, posting):  # type: ignore[no-untyped-def]
+        from matomeru.llm import JobFitDecision
+
+        return JobFitDecision(fits=True, reason="fits")
+
     monkeypatch.setattr(jobs_pipeline, "send_mail", fake_send_mail)
     monkeypatch.setattr(jobs_pipeline, "make_agent", lambda runtime: None)
     monkeypatch.setattr(jobs_pipeline, "summarize_job", fake_summarize)
+    monkeypatch.setattr(jobs_pipeline, "screen_job", fake_screen)
     monkeypatch.setattr(jobs_pipeline, "RerankerClient", FakeReranker)
 
     class FakeNotesClient(FakeNotes):
@@ -486,3 +492,62 @@ class TestSectionQueries:
 
         assert code == 0
         assert SENT_MESSAGES == []
+
+
+class TestFitScreening:
+    """The LLM screening pass between reranker and summaries."""
+
+    def test_not_fitting_excluded_and_state_advanced(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A fits=false posting is excluded (log-only), no partial, state advanced."""
+        runtime = make_runtime(tmp_path)
+        app = make_app(tmp_path, SSF_SOURCE)
+        stub_delivery(monkeypatch)
+        stub_collection(monkeypatch, {"example": [p("S1", "example", description="x", title="Role")]})
+        FAKE_SCORES.clear()
+        FAKE_SCORES.extend([-1.0])
+
+        async def fake_screen(agent, profile_text, cv_text, posting):  # type: ignore[no-untyped-def]
+            return JobFitDecision(fits=False, reason="factory role, not ML")
+
+        monkeypatch.setattr(jobs_pipeline, "screen_job", fake_screen)
+
+        code = run_pipeline(app, runtime)
+
+        assert code == 0  # exclusion is not a failure
+        assert "Role" not in SENT_MESSAGES[0][1]
+        assert "S1" in load_jobs_index(runtime.state_db_path, "example")  # not retried
+
+    def test_screening_failure_conservative_exclusion(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A failed screening call excludes the posting without marking partial."""
+        runtime = make_runtime(tmp_path)
+        app = make_app(tmp_path, SSF_SOURCE)
+        stub_delivery(monkeypatch)
+        stub_collection(monkeypatch, {"example": [p("S1", "example", description="x", title="Role")]})
+        FAKE_SCORES.clear()
+        FAKE_SCORES.extend([-1.0])
+
+        async def failing_screen(agent, profile_text, cv_text, posting):  # type: ignore[no-untyped-def]
+            raise RuntimeError("LLM down")
+
+        monkeypatch.setattr(jobs_pipeline, "screen_job", failing_screen)
+
+        code = run_pipeline(app, runtime)
+
+        assert code == 0  # conservative exclusion, run completes
+        assert "S1" in load_jobs_index(runtime.state_db_path, "example")
+        assert "summary failed" not in SENT_MESSAGES[0][1]
+
+    def test_digest_header_shows_ranked_and_kept(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The count line distinguishes reranked from post-screening kept."""
+        runtime = make_runtime(tmp_path)
+        app = make_app(tmp_path, SSF_SOURCE)
+        stub_delivery(monkeypatch)
+        stub_collection(monkeypatch, {"example": [p("S1", "example", description="x", title="Role")]})
+        FAKE_SCORES.clear()
+        FAKE_SCORES.extend([-1.0])
+
+        run_pipeline(app, runtime)
+
+        body = SENT_MESSAGES[0][1]
+        assert "ranked 1" in body
+        assert "kept 1 after fit screening" in body
