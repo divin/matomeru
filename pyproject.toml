@@ -1,6 +1,6 @@
 [project]
 name = "matomeru"
-version = "1.3.1"
+version = "1.3.2"
 description = "Daily Reddit and arXiv digests with personalized summaries"
 readme = "README.md"
 authors = [

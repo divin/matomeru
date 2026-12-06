@@ -16,6 +16,7 @@ from matomeru.jobs.models import JobPosting
 # (re-checking every stored posting daily would mean fetching each
 # employer's full catalog every run).
 DETAIL_BASED_PLATFORMS = ("workday", "generic-html:esa", "generic-html:bwi")
+DETAIL_BASED_PARSERS = ("esa", "bwi", "cyber-valley", "euspa")
 
 
 async def fetch_listings(
@@ -63,4 +64,6 @@ async def enrich_postings(
 
 def needs_detail_fetch(source: JobsSource) -> bool:
     """Whether this platform's descriptions require per-posting fetches."""
-    return source.platform == "workday" or (source.platform == "generic-html" and source.parser in ("esa", "bwi"))
+    return source.platform == "workday" or (
+        source.platform == "generic-html" and source.parser in DETAIL_BASED_PARSERS
+    )

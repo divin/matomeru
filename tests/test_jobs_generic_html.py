@@ -388,3 +388,191 @@ class TestGenericShared:
     def test_extract_tag_block_missing(self) -> None:
         """No matching block returns None."""
         assert _extract_tag_block("<p>nothing</p>", "main") is None
+
+
+# ---------------------------------------------------------------------------
+# Cyber Valley
+# ---------------------------------------------------------------------------
+
+CV_SOURCE = JobsSource(platform="generic-html", url="https://cyber-valley.de/de/karriere/", name="cyber-valley", parser="cyber-valley")
+
+_CV_LISTING = (
+    '<html><body>'
+    '<a href="https://cyber-valley.de/de/job/data-scientist/" target="_self">Data Scientist</a>'
+    '<a href="https://cyber-valley.de/de/job/ai-research-engineering/">AI Research Engineering</a>'
+    '<a href="https://cyber-valley.de/de/job/data-scientist/" target="_self">Data Scientist</a>'
+    "</body></html>"
+)
+
+_CV_DETAIL = (
+    '<html><body><main>nav</main>'
+    '<div class="entry-content"><h1>Data Scientist</h1><p>ML research in Tuebingen.</p>'
+    '<div class="nested"><p>Second paragraph</p></div></div></body></html>'
+)
+
+
+class TestCyberValley:
+    """Cyber Valley listing anchors and 429-tolerant detail fetch."""
+
+    def test_listing_dedupes_by_slug(self) -> None:
+        """Duplicate anchors collapse to one posting."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=_CV_LISTING)
+
+        postings = run_listings(CV_SOURCE, handler)
+        assert len(postings) == 2
+        assert postings[0].id == "data-scientist"
+        assert postings[0].title == "Data Scientist"
+        assert postings[0].url == "https://cyber-valley.de/de/job/data-scientist/"
+
+    def test_detail_retries_429(self) -> None:
+        """A 429 is retried with a backoff and then parsed."""
+        from matomeru.jobs.models import JobPosting
+
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(429, text="slow down")
+            return httpx.Response(200, text=_CV_DETAIL)
+
+        posting = JobPosting(id="data-scientist", title="Data Scientist", source="cyber-valley", url=CV_SOURCE.url)
+        enriched = run_detail(CV_SOURCE, posting, handler)
+        assert calls["n"] == 2
+        assert "ML research in Tuebingen." in enriched.description
+        assert "nav" not in enriched.description
+
+
+# ---------------------------------------------------------------------------
+# EURAXESS
+# ---------------------------------------------------------------------------
+
+EURAXESS_SOURCE = JobsSource(
+    platform="generic-html",
+    url="https://euraxess.ec.europa.eu/jobs/search?f%5B0%5D=job_country%3A794",
+    name="euraxess",
+    parser="euraxess",
+)
+
+
+def _euraxess_page(items: list[tuple[str, str, str]]) -> str:
+    """(id, title, snippet) rows in the EURAXESS shape."""
+    rows = "".join(
+        f'<div class="row"><span class="ecl-meta">Posted on: 3 December 2026</span>'
+        f'<a href="/jobs/{jid}" class="ecl-link ecl-link--standalone"><span>{title}</span></a>'
+        f"<p>{snippet}</p></div>"
+        for jid, title, snippet in items
+    )
+    return f"<html><body>{rows}</body></html>"
+
+
+class TestEuraxess:
+    """EURAXESS rows, snippet descriptions, and page walking."""
+
+    def test_rows_parsed(self) -> None:
+        """ID, title, and the following snippet become the description."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                text=_euraxess_page(
+                    [
+                        ("483286", "PhD Position in Mainz", "We are looking for a motivated candidate (65% TV-L E13)."),
+                        ("483535", "Postdoc in Jülich", "AI for self-driving labs."),
+                    ]
+                ),
+            )
+
+        postings = run_listings(EURAXESS_SOURCE, handler)
+        assert len(postings) == 2
+        assert postings[0].id == "483286"
+        assert postings[0].url == "https://euraxess.ec.europa.eu/jobs/483286"
+        assert "TV-L E13" in postings[0].description
+        assert postings[1].description == "AI for self-driving labs."
+
+    def test_pagination_stops_on_repeat(self) -> None:
+        """Walking stops when a page yields no new IDs."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "page=1" in url:
+                return httpx.Response(
+                    200, text=_euraxess_page([("483286", "PhD Position in Mainz", "seen again")])
+                )
+            return httpx.Response(
+                200, text=_euraxess_page([("483286", "PhD Position in Mainz", "first")])
+            )
+
+        postings = run_listings(EURAXESS_SOURCE, handler, max_pages=5)
+        assert len(postings) == 1
+
+
+# ---------------------------------------------------------------------------
+# EUSPA Space Career Launchpad
+# ---------------------------------------------------------------------------
+
+EUSPA_SOURCE = JobsSource(
+    platform="generic-html",
+    url="https://eu-space.europa.eu/economy/skills-and-education/space-career-launchpad/job-openings",
+    name="euspa",
+    parser="euspa",
+)
+
+
+def _euspa_card(slug: str, title: str, company: str, location: str) -> str:
+    """One launchpad card in the observed shape."""
+    base = "https://eu-space.europa.eu/economy/skills-and-education/space-career-launchpad/job-openings"
+    return (
+        f'<div class="card"><div class="card__img"></div><div class="card__body">'
+        f'<div class="card__content"><div class="card__title">'
+        f'<a href="{base}/{slug}">{title}</a></div>'
+        f'<div class="card__subtitle text-black">{company}</div>'
+        f'<div class="card__text "><div class="text-secondary"> {location} </div>'
+        f"</div></div></div></div>"
+    )
+
+
+class TestEuspa:
+    """EUSPA cards, company suffix, pagination, and detail extraction."""
+
+    def test_cards_parsed(self) -> None:
+        """Title gets the company suffix; location and detail URL carry over."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                text=_euspa_card("software-and-platform-engineer", "Software and Platform Engineer", "GMV", "Ramonville-Saint-Agne, France")
+                + _euspa_card("flight-dynamics-engineer", "Flight Dynamics Software Engineer", "GMV", "Darmstadt, Germany"),
+            )
+
+        postings = run_listings(EUSPA_SOURCE, handler)
+        assert len(postings) == 2
+        assert postings[0].id == "software-and-platform-engineer"
+        assert postings[0].title == "Software and Platform Engineer (GMV)"
+        assert postings[0].location == "Ramonville-Saint-Agne, France"
+        assert "Software and Platform Engineer at GMV" in postings[0].description
+
+    def test_pagination_and_detail(self) -> None:
+        """Page walking appends page=N; detail uses the <main> block."""
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            if "page=1" in str(request.url):
+                return httpx.Response(200, text="<html><body>no cards</body></html>")
+            return httpx.Response(
+                200,
+                text=_euspa_card("software-and-platform-engineer", "Software and Platform Engineer", "GMV", "France"),
+            )
+
+        postings = run_listings(EUSPA_SOURCE, handler, max_pages=5)
+        assert len(postings) == 1
+        assert any("page=1" in u for u in seen)
+
+        from matomeru.jobs.models import JobPosting
+
+        posting = JobPosting(id="x", title="T", source="euspa", url=EUSPA_SOURCE.url)
+        enriched = run_detail(EUSPA_SOURCE, posting, lambda r: httpx.Response(200, text="<main><p>Job description</p></main>"))
+        assert enriched.description == "Job description"

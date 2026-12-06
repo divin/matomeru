@@ -14,6 +14,7 @@ GenericHtmlError; per-source isolation is the pipeline's job (8e).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import date
@@ -42,7 +43,7 @@ class UnknownParserError(GenericHtmlError):
 
 
 # Parsers that need per-posting detail fetches for descriptions.
-_PARSERS_WITH_DETAILS = ("esa", "bwi")
+_PARSERS_WITH_DETAILS = ("esa", "bwi", "cyber-valley", "euspa")
 
 
 async def fetch_generic_listings(
@@ -67,6 +68,12 @@ async def fetch_generic_listings(
         return await _tuebingen_listings(source, client=client, timeout=timeout)
     if parser == "hida":
         return await _hida_listings(source, client=client, timeout=timeout, max_pages=max_pages)
+    if parser == "cyber-valley":
+        return await _cyber_valley_listings(source, client=client, timeout=timeout)
+    if parser == "euraxess":
+        return await _euraxess_listings(source, client=client, timeout=timeout, max_pages=max_pages)
+    if parser == "euspa":
+        return await _euspa_listings(source, client=client, timeout=timeout, max_pages=max_pages)
     raise UnknownParserError(f"No generic-html parser named {source.parser!r}")
 
 
@@ -113,6 +120,18 @@ async def fetch_generic_detail(
         if block is None:
             raise GenericHtmlError(f"BWI detail page has no <main> block: {posting.url}")
         return posting.model_copy(update={"description": html_to_text(block)})
+    if source.parser == "cyber-valley":
+        html = await _get_html_with_retry(posting.url, client=client, timeout=timeout)
+        block = _extract_tag_block(html, "div", "entry-content") or _extract_tag_block(html, "main")
+        if block is None:
+            raise GenericHtmlError(f"Cyber Valley detail page has no content block: {posting.url}")
+        return posting.model_copy(update={"description": html_to_text(block)})
+    if source.parser == "euspa":
+        html = await _get_html(posting.url, client=client, timeout=timeout)
+        block = _extract_tag_block(html, "main")
+        if block is None:
+            raise GenericHtmlError(f"EUSPA detail page has no <main> block: {posting.url}")
+        return posting.model_copy(update={"description": html_to_text(block)})
     raise UnknownParserError(f"Parser {source.parser!r} has no detail stage")
 
 
@@ -121,11 +140,14 @@ async def fetch_generic_detail(
 # ---------------------------------------------------------------------------
 
 
+BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+
 async def _get_html(url: str, *, client: httpx.AsyncClient | None, timeout: float) -> str:
     """GET a page and return its text body."""
-    from matomeru.jobs.adapters.workday import BROWSER_USER_AGENT
-
-    headers = {"Accept": "text/html", "User-Agent": BROWSER_USER_AGENT}
+    headers = {"Accept": "text/html", "User-Agent": BROWSER_UA}
     try:
         if client is None:
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as owned:
@@ -137,6 +159,41 @@ async def _get_html(url: str, *, client: httpx.AsyncClient | None, timeout: floa
     if response.status_code != 200:
         raise GenericHtmlError(f"Request to {url} returned HTTP {response.status_code}")
     return response.text
+
+
+async def _get_html_with_retry(
+    url: str,
+    *,
+    client: httpx.AsyncClient | None,
+    timeout: float,
+    retries: int = 2,
+    backoff_seconds: float = 20.0,
+) -> str:
+    """GET a page, retrying HTTP 429 rate limits with a pause.
+
+    Cyber Valley's WordPress rate limiter answers bursts of detail fetches
+    with 429; a short backoff clears it. Other statuses and transport
+    errors are not retried.
+    """
+    for attempt in range(retries + 1):
+        try:
+            if client is None:
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as owned:
+                    response = await owned.get(url, headers={"User-Agent": BROWSER_UA})
+            else:
+                response = await client.get(
+                    url, headers={"User-Agent": BROWSER_UA}, timeout=timeout, follow_redirects=True
+                )
+        except httpx.HTTPError as e:
+            raise GenericHtmlError(f"Request to {url} failed: {e}") from e
+        if response.status_code == 429 and attempt < retries:
+            logger.info("429 from %s; backing off %.0fs (attempt %d)", url, backoff_seconds, attempt + 1)
+            await asyncio.sleep(backoff_seconds)
+            continue
+        if response.status_code != 200:
+            raise GenericHtmlError(f"Request to {url} returned HTTP {response.status_code}")
+        return response.text
+    raise GenericHtmlError(f"Request to {url} kept returning HTTP 429 after {retries} retries")
 
 
 class _TagBlockExtractor(HTMLParser):
@@ -513,3 +570,156 @@ def _hida_pagination_urls(html: str, first_page_url: str) -> list[str]:
 def html_unescape_href(href: str) -> str:
     """Unescape &amp; in href attributes."""
     return unescape_html(href) if "&amp;" in href else href
+
+
+# ---------------------------------------------------------------------------
+# Cyber Valley (WordPress; 429 rate-limits aggressive fetching)
+# ---------------------------------------------------------------------------
+
+# Listing: <a href="https://cyber-valley.de/de/job/{slug}/">Title</a>.
+_CV_ANCHOR_RE = re.compile(r'<a[^>]*href="(https://cyber-valley\.de/de/job/[^"]+)"[^>]*>(.*?)</a>', re.DOTALL)
+
+
+def _parse_cyber_valley_listing(html: str, source: JobsSource) -> list[JobPosting]:
+    """Parse Cyber Valley job anchors into postings (no descriptions)."""
+    label = source_label(source)
+    by_id: dict[str, JobPosting] = {}
+    for match in _CV_ANCHOR_RE.finditer(html):
+        href, title = match.group(1), match.group(2)
+        slug = href.rstrip("/").split("/")[-1]
+        if slug in by_id:
+            continue
+        by_id[slug] = JobPosting(id=slug, title=html_to_text(title), url=href, source=label)
+    return list(by_id.values())
+
+
+async def _cyber_valley_listings(
+    source: JobsSource, *, client: httpx.AsyncClient | None, timeout: float
+) -> list[JobPosting]:
+    """Fetch the Cyber Valley careers page and parse its anchors."""
+    html = await _get_html(source.url, client=client, timeout=timeout)
+    return _parse_cyber_valley_listing(html, source)
+
+
+# ---------------------------------------------------------------------------
+# EURAXESS (Drupal; filtered search, snippet descriptions on the listing)
+# ---------------------------------------------------------------------------
+
+_EURAXESS_ANCHOR_RE = re.compile(r'<a href="(/jobs/\d+)"[^>]*>(.*?)</a>', re.DOTALL)
+_EURAXESS_BASE = "https://euraxess.ec.europa.eu"
+
+
+def _parse_euraxess_listing(html: str, source: JobsSource) -> list[JobPosting]:
+    """Parse one EURAXESS search page: title anchors plus following snippet text.
+
+    Each row renders a meta line (Posted on…), the title anchor, and a
+    description snippet. The chunk between one job anchor and the next is
+    the row's text; it is used as-is as the description.
+    """
+    label = source_label(source)
+    matches = list(_EURAXESS_ANCHOR_RE.finditer(html))
+    by_id: dict[str, JobPosting] = {}
+    for i, match in enumerate(matches):
+        job_path, title = match.group(1), match.group(2)
+        job_id = job_path.split("/")[-1]
+        if job_id in by_id:
+            continue
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(html)
+        snippet = html_to_text(html[match.end() : end])
+        by_id[job_id] = JobPosting(
+            id=job_id,
+            title=html_to_text(title),
+            url=f"{_EURAXESS_BASE}{job_path}",
+            description=snippet,
+            source=label,
+        )
+    return list(by_id.values())
+
+
+def _euraxess_page_url(url: str, page: int) -> str:
+    """Return the search URL for a page number (appends/replaces page=N)."""
+    if re.search(r"[?&]page=\d+", url):
+        return re.sub(r"page=\d+", f"page={page}", url)
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}page={page}"
+
+
+async def _euraxess_listings(
+    source: JobsSource, *, client: httpx.AsyncClient | None, timeout: float, max_pages: int
+) -> list[JobPosting]:
+    """Walk EURAXESS search pages (page 0 first) until no new postings appear."""
+    postings_by_id: dict[str, JobPosting] = {}
+    seen_ids: set[str] = set()
+    for page in range(max_pages):
+        html = await _get_html(_euraxess_page_url(source.url, page), client=client, timeout=timeout)
+        postings = _parse_euraxess_listing(html, source)
+        new = [p for p in postings if p.id not in seen_ids]
+        for posting in new:
+            seen_ids.add(posting.id)
+            postings_by_id[posting.id] = posting
+        if not new:
+            break
+    else:
+        logger.warning("EURAXESS pagination for %s stopped at max_pages=%d", source_label(source), max_pages)
+    return list(postings_by_id.values())
+
+
+# ---------------------------------------------------------------------------
+# EUSPA Space Career Launchpad (Drupal cards; detail pages carry the text)
+# ---------------------------------------------------------------------------
+
+_EUSPA_CARD_RE = re.compile(
+    r'<div class="card__title">\s*<a href="(?P<url>[^"]+)">(?P<title>[^<]+)</a>\s*</div>\s*'
+    r'<div class="card__subtitle[^"]*">(?P<company>[^<]*)</div>\s*<div class="card__text[^"]*">\s*'
+    r'<div class="text-secondary">\s*(?P<location>[^<]+?)\s*</div>',
+    re.DOTALL,
+)
+
+
+def _parse_euspa_listing(html: str, source: JobsSource) -> list[JobPosting]:
+    """Parse EUSPA launchpad cards: title, company, location, detail URL."""
+    label = source_label(source)
+    by_id: dict[str, JobPosting] = {}
+    for match in _EUSPA_CARD_RE.finditer(html):
+        url = match.group("url")
+        title = html_to_text(match.group("title"))
+        company = html_to_text(match.group("company"))
+        location = html_to_text(match.group("location"))
+        description = f"{title} at {company}. {location}."
+        by_id[url] = JobPosting(
+            id=url.rstrip("/").split("/")[-1],
+            title=f"{title} ({company})" if company else title,
+            location=location,
+            url=url,
+            description=description,
+            source=label,
+        )
+    return list(by_id.values())
+
+
+def _euspa_page_url(url: str, page: int) -> str:
+    """Return the launchpad URL for a page number (appends/replaces page=N)."""
+    if re.search(r"[?&]page=\d+", url):
+        return re.sub(r"page=\d+", f"page={page}", url)
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}page={page}"
+
+
+async def _euspa_listings(
+    source: JobsSource, *, client: httpx.AsyncClient | None, timeout: float, max_pages: int
+) -> list[JobPosting]:
+    """Walk launchpad pages (page 0 first) until no new postings appear."""
+    postings_by_id: dict[str, JobPosting] = {}
+    seen_ids: set[str] = set()
+    for page in range(max_pages):
+        html = await _get_html(_euspa_page_url(source.url, page), client=client, timeout=timeout)
+        postings = _parse_euspa_listing(html, source)
+        new = [p for p in postings if p.id not in seen_ids]
+        for posting in new:
+            seen_ids.add(posting.id)
+            postings_by_id[posting.id] = posting
+        if not new:
+            break
+    else:
+        logger.warning("EUSPA pagination for %s stopped at max_pages=%d", source_label(source), max_pages)
+    return list(postings_by_id.values())
