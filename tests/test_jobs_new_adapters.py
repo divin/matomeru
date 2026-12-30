@@ -120,7 +120,7 @@ def test_eighty_thousand_hours_fetch() -> None:
         "title": "AI Researcher",
         "url_external": "https://example.org/job/1",
         "description": "<p>Do research.</p>",
-        "card_locations": "['Example City, Germany']",
+        "card_locations": ["Example City, Germany"],
     }
 
     def handler(request: httpx.Request) -> httpx.Response:

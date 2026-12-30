@@ -18,7 +18,7 @@ import re
 from urllib.parse import urlparse
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from matomeru.jobs.adapters.html_text import html_to_text
 from matomeru.jobs.config import JobsSource, source_label
@@ -45,9 +45,22 @@ class EightyThousandHoursHit(BaseModel):
     url_external: str = Field(default="", alias="url_external")
     description: str = ""
     description_short: str = Field(default="", alias="description_short")
-    card_locations: str = Field(default="", alias="card_locations")
+    card_locations: list[str] = Field(default_factory=list, alias="card_locations")
 
     model_config = {"populate_by_name": True}
+
+    @field_validator("card_locations", mode="before")
+    @classmethod
+    def _coerce_card_locations(cls, value: object) -> object:
+        """Accept a JSON list, or a Python-literal string of one."""
+        if isinstance(value, str) and value.strip():
+            try:
+                parsed = ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                return [value]
+            if isinstance(parsed, list):
+                return parsed
+        return value
 
 
 class EightyThousandHoursResponse(BaseModel):
@@ -117,7 +130,7 @@ async def fetch_eighty_thousand_hours_listings(
         JobPosting(
             id=hit.object_id,
             title=hit.title,
-            location=_first_location(hit.card_locations),
+            location=hit.card_locations[0] if hit.card_locations else "",
             url=hit.url_external,
             description=html_to_text(hit.description or hit.description_short),
             source=label,
@@ -130,17 +143,6 @@ async def fetch_eighty_thousand_hours_listings(
 def _encode_algolia_params(params: dict[str, str]) -> str:
     """Encode query params the way the Algolia query API expects."""
     return "&".join(f"{key}={value}" for key, value in params.items())
-
-
-def _first_location(card_locations: str) -> str:
-    """First entry of the board's Python-literal location list, or ''."""
-    try:
-        parsed = ast.literal_eval(card_locations)
-    except (ValueError, SyntaxError):
-        return card_locations
-    if isinstance(parsed, list) and parsed and isinstance(parsed[0], str):
-        return parsed[0]
-    return ""
 
 
 async def _get_html(url: str, *, client: httpx.AsyncClient | None, timeout: float) -> str:
