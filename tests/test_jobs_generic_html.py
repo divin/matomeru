@@ -394,10 +394,12 @@ class TestGenericShared:
 # Cyber Valley
 # ---------------------------------------------------------------------------
 
-CV_SOURCE = JobsSource(platform="generic-html", url="https://cyber-valley.de/de/karriere/", name="cyber-valley", parser="cyber-valley")
+CV_SOURCE = JobsSource(
+    platform="generic-html", url="https://cyber-valley.de/de/karriere/", name="cyber-valley", parser="cyber-valley"
+)
 
 _CV_LISTING = (
-    '<html><body>'
+    "<html><body>"
     '<a href="https://cyber-valley.de/de/job/data-scientist/" target="_self">Data Scientist</a>'
     '<a href="https://cyber-valley.de/de/job/ai-research-engineering/">AI Research Engineering</a>'
     '<a href="https://cyber-valley.de/de/job/data-scientist/" target="_self">Data Scientist</a>'
@@ -405,7 +407,7 @@ _CV_LISTING = (
 )
 
 _CV_DETAIL = (
-    '<html><body><main>nav</main>'
+    "<html><body><main>nav</main>"
     '<div class="entry-content"><h1>Data Scientist</h1><p>ML research in Tuebingen.</p>'
     '<div class="nested"><p>Second paragraph</p></div></div></body></html>'
 )
@@ -498,12 +500,8 @@ class TestEuraxess:
         def handler(request: httpx.Request) -> httpx.Response:
             url = str(request.url)
             if "page=1" in url:
-                return httpx.Response(
-                    200, text=_euraxess_page([("483286", "PhD Position in Mainz", "seen again")])
-                )
-            return httpx.Response(
-                200, text=_euraxess_page([("483286", "PhD Position in Mainz", "first")])
-            )
+                return httpx.Response(200, text=_euraxess_page([("483286", "PhD Position in Mainz", "seen again")]))
+            return httpx.Response(200, text=_euraxess_page([("483286", "PhD Position in Mainz", "first")]))
 
         postings = run_listings(EURAXESS_SOURCE, handler, max_pages=5)
         assert len(postings) == 1
@@ -543,8 +541,15 @@ class TestEuspa:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200,
-                text=_euspa_card("software-and-platform-engineer", "Software and Platform Engineer", "GMV", "Ramonville-Saint-Agne, France")
-                + _euspa_card("flight-dynamics-engineer", "Flight Dynamics Software Engineer", "GMV", "Darmstadt, Germany"),
+                text=_euspa_card(
+                    "software-and-platform-engineer",
+                    "Software and Platform Engineer",
+                    "GMV",
+                    "Ramonville-Saint-Agne, France",
+                )
+                + _euspa_card(
+                    "flight-dynamics-engineer", "Flight Dynamics Software Engineer", "GMV", "Darmstadt, Germany"
+                ),
             )
 
         postings = run_listings(EUSPA_SOURCE, handler)
@@ -574,5 +579,7 @@ class TestEuspa:
         from matomeru.jobs.models import JobPosting
 
         posting = JobPosting(id="x", title="T", source="euspa", url=EUSPA_SOURCE.url)
-        enriched = run_detail(EUSPA_SOURCE, posting, lambda r: httpx.Response(200, text="<main><p>Job description</p></main>"))
+        enriched = run_detail(
+            EUSPA_SOURCE, posting, lambda r: httpx.Response(200, text="<main><p>Job description</p></main>")
+        )
         assert enriched.description == "Job description"

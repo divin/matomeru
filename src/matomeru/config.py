@@ -59,6 +59,9 @@ class AppConfig:
     jobs_cv_path: str = ""
     jobs_profile_path: str = ""
     reranker_jobs_min_score: float = -6.0
+    # Per-source top-N kept by the jobs funnel before LLM screening.
+    # Keep in sync with jobs.config.DEFAULT_JOBS_TOP_N_PER_SOURCE.
+    reranker_jobs_top_n_per_source: int = 5
     notes_jobs_folder: str = ""
 
 
@@ -156,6 +159,7 @@ def load_app_config(path: str | None = None) -> AppConfig:
     reranker_arxiv_min_score = reranker.get("arxiv_min_score", -6.0)
     reranker_min_score = reranker.get("min_score")
     reranker_jobs_min_score = reranker.get("jobs_min_score", DEFAULT_JOBS_MIN_SCORE)
+    reranker_jobs_top_n_per_source = reranker.get("jobs_top_n_per_source", 5)
     _validate_reranker(
         reranker_reddit_top_x,
         reranker_arxiv_min_score,
@@ -164,6 +168,16 @@ def load_app_config(path: str | None = None) -> AppConfig:
     if not isinstance(reranker_jobs_min_score, (int, float)) or isinstance(reranker_jobs_min_score, bool):
         raise ConfigError(
             f"Configuration file [reranker] 'jobs_min_score' must be a number, got: {reranker_jobs_min_score!r}"
+        )
+    if not isinstance(reranker_jobs_top_n_per_source, int) or isinstance(reranker_jobs_top_n_per_source, bool):
+        raise ConfigError(
+            f"Configuration file [reranker] 'jobs_top_n_per_source' must be an integer, "
+            f"got: {reranker_jobs_top_n_per_source!r}"
+        )
+    if reranker_jobs_top_n_per_source < 1:
+        raise ConfigError(
+            f"Configuration file [reranker] 'jobs_top_n_per_source' must be at least 1, "
+            f"got: {reranker_jobs_top_n_per_source!r}"
         )
 
     # Extract notes section
@@ -191,6 +205,7 @@ def load_app_config(path: str | None = None) -> AppConfig:
         jobs_cv_path=jobs_config.cv_path,
         jobs_profile_path=jobs_config.profile_path,
         reranker_jobs_min_score=float(reranker_jobs_min_score),
+        reranker_jobs_top_n_per_source=reranker_jobs_top_n_per_source,
         notes_jobs_folder=notes_jobs_folder,
         notes_reddit_folder=notes_reddit_folder,
         notes_arxiv_folder=notes_arxiv_folder,

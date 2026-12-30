@@ -15,6 +15,7 @@ GenericHtmlError; per-source isolation is the pipeline's job (8e).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from datetime import date
@@ -43,7 +44,7 @@ class UnknownParserError(GenericHtmlError):
 
 
 # Parsers that need per-posting detail fetches for descriptions.
-_PARSERS_WITH_DETAILS = ("esa", "bwi", "cyber-valley", "euspa")
+_PARSERS_WITH_DETAILS = ("esa", "bwi", "cyber-valley", "euspa", "enbw")
 
 
 async def fetch_generic_listings(
@@ -74,6 +75,8 @@ async def fetch_generic_listings(
         return await _euraxess_listings(source, client=client, timeout=timeout, max_pages=max_pages)
     if parser == "euspa":
         return await _euspa_listings(source, client=client, timeout=timeout, max_pages=max_pages)
+    if parser == "enbw":
+        return await _enbw_listings(source, client=client, timeout=timeout)
     raise UnknownParserError(f"No generic-html parser named {source.parser!r}")
 
 
@@ -132,6 +135,12 @@ async def fetch_generic_detail(
         if block is None:
             raise GenericHtmlError(f"EUSPA detail page has no <main> block: {posting.url}")
         return posting.model_copy(update={"description": html_to_text(block)})
+    if source.parser == "enbw":
+        html = await _get_html(posting.url, client=client, timeout=timeout)
+        description = _enbw_description_from_html(html)
+        if not description:
+            raise GenericHtmlError(f"EnBW detail page has no description: {posting.url}")
+        return posting.model_copy(update={"description": description})
     raise UnknownParserError(f"Parser {source.parser!r} has no detail stage")
 
 
@@ -723,3 +732,88 @@ async def _euspa_listings(
     else:
         logger.warning("EUSPA pagination for %s stopped at max_pages=%d", source_label(source), max_pages)
     return list(postings_by_id.values())
+
+
+def _parse_enbw_listing(html: str, source: JobsSource) -> list[JobPosting]:
+    """Parse EnBW's Phenom listing page.
+
+    The server-rendered page embeds the first page of results as JSON
+    under ``eagerLoadRefineSearch.data.jobs``. Each entry carries a
+    ``jobId``, ``title``, ``location``, and a short ``descriptionTeaser``;
+    the full text comes from the detail fetch. The listing URL's
+    ``from=`` offset paginates, but one page (10 hits) is enough for the
+    funnel's top-N; callers fetch the page the source URL points at.
+    """
+    label = source_label(source)
+    jobs_marker = html.find('"jobs":[')
+    if jobs_marker < 0:
+        raise GenericHtmlError("EnBW listing page has no embedded jobs array")
+    try:
+        jobs, _end = json.JSONDecoder().raw_decode(html, jobs_marker + len('"jobs":'))
+    except ValueError as e:
+        raise GenericHtmlError(f"EnBW listing page jobs array is not valid JSON: {e}") from e
+    if not isinstance(jobs, list):
+        raise GenericHtmlError("EnBW listing page jobs array is not a list")
+    postings: list[JobPosting] = []
+    for entry in jobs:
+        if not isinstance(entry, dict):
+            continue
+        job_id = entry.get("jobId")
+        title = entry.get("title")
+        if not isinstance(job_id, str) or not job_id or not isinstance(title, str) or not title:
+            continue
+        postings.append(
+            JobPosting(
+                id=job_id,
+                title=title,
+                location=str(entry.get("location") or ""),
+                url=_enbw_detail_url(source.url, job_id),
+                description=str(entry.get("descriptionTeaser") or ""),
+                source=label,
+            )
+        )
+    return postings
+
+
+def _enbw_detail_url(listing_url: str, job_id: str) -> str:
+    """Detail URL: origin + locale path segments + ``/job/{job_id}``."""
+    parsed = urlparse(listing_url)
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    locale_path = "/".join(segments[:2]) if len(segments) >= 2 else ""
+    return (
+        f"{parsed.scheme}://{parsed.netloc}/{locale_path}/job/{job_id}"
+        if locale_path
+        else f"{parsed.scheme}://{parsed.netloc}/job/{job_id}"
+    )
+
+
+def _enbw_description_from_html(html: str) -> str:
+    """Extract the full description from a Phenom detail page.
+
+    Prefers the machine-readable ``ml_Description`` field, falling back
+    to the ``ml_job_overview`` summary and then the page's plain text.
+    """
+    for key in ("ml_Description",):
+        marker = html.find(f'"{key}":')
+        if marker >= 0:
+            try:
+                value, _end = json.JSONDecoder().raw_decode(html, marker + len(f'"{key}":'))
+            except ValueError:
+                value = None
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    overview_marker = html.find('"ml_job_overview"')
+    if overview_marker >= 0:
+        try:
+            overview, _end = json.JSONDecoder().raw_decode(html, overview_marker + len('"ml_job_overview":'))
+        except ValueError:
+            overview = None
+        if isinstance(overview, dict) and isinstance(overview.get("summary"), str):
+            return overview["summary"].strip()
+    return html_to_text(html)
+
+
+async def _enbw_listings(source: JobsSource, *, client: httpx.AsyncClient | None, timeout: float) -> list[JobPosting]:
+    """Fetch and parse the EnBW search-results page the URL points at."""
+    html = await _get_html(source.url, client=client, timeout=timeout)
+    return _parse_enbw_listing(html, source)

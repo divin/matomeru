@@ -65,6 +65,8 @@ class ScoredJob(BaseModel):
     adjusted_score: float  # score + location penalty (logit space)
     section: str
     kept: bool = False
+    # 1-based rank within its source by adjusted score (log-only; not persisted).
+    rank: int | None = None
 
 
 async def funnel_jobs_postings(
@@ -73,10 +75,11 @@ async def funnel_jobs_postings(
     rerank_sections,
     *,
     min_score: float,
+    top_n_per_source: int,
     location_tiers: list[LocationTier],
     location_penalty_fallback: float,
 ) -> tuple[list[JobPosting], list[JobPosting], list[ScoredJob]]:
-    """Score postings against the jobs profile and keep those above threshold.
+    """Score postings against the jobs profile; keep a per-source top-N.
 
     ``rerank_sections`` is the injected scoring callable (tests stub it;
     production passes the reranker client's
@@ -85,14 +88,17 @@ async def funnel_jobs_postings(
 
     Selection: the raw max score across section queries picks the winning
     section; the location tier penalty is added to that raw score BEFORE
-    the threshold comparison (soft ordering, not a filter — a high raw
-    score beats the penalty). Kept postings are the adjusted-score
-    survivors; deterministic tie-break for logging is adjusted score desc,
-    then job id.
+    ranking (soft ordering, not a filter — a high raw score beats the
+    penalty). Within each ``posting.source`` group, postings are ranked by
+    adjusted score descending (tie-break: job id ascending) and the top
+    ``top_n_per_source`` with adjusted score ≥ ``min_score`` (a loose
+    floor) are kept — the LLM fit-screening stage decides among them.
 
     Returns:
-        (kept, dropped, scored) — kept/dropped in input order, one
-        ScoredJob per input posting.
+        (kept, dropped, scored) — kept sorted by adjusted score
+        descending (tie-break job id), dropped in input order, one
+        ScoredJob per input posting (``scored`` in input order, each
+        with its within-source ``rank``).
     """
     if not postings:
         return [], [], []
@@ -116,15 +122,24 @@ async def funnel_jobs_postings(
             )
         )
 
-    kept_indices = {i for i, item in enumerate(scored) if item.adjusted_score >= min_score}
-    for i in kept_indices:
-        scored[i].kept = True
-    kept = [p for i, p in enumerate(postings) if i in kept_indices]
+    by_source: dict[str, list[int]] = {}
+    for i, posting in enumerate(postings):
+        by_source.setdefault(posting.source, []).append(i)
+    kept_indices: set[int] = set()
+    for indices in by_source.values():
+        ranked = sorted(indices, key=lambda i: (-scored[i].adjusted_score, postings[i].id))
+        for rank, i in enumerate(ranked, start=1):
+            scored[i].rank = rank
+            if rank <= top_n_per_source and scored[i].adjusted_score >= min_score:
+                scored[i].kept = True
+                kept_indices.add(i)
+    kept = [postings[i] for i in sorted(kept_indices, key=lambda i: (-scored[i].adjusted_score, postings[i].id))]
     dropped = [p for i, p in enumerate(postings) if i not in kept_indices]
     logger.info(
-        "jobs funnel scored %d posting(s), kept %d (min_score=%s)",
+        "jobs funnel scored %d posting(s), kept %d (top_n_per_source=%s, min_score=%s)",
         len(postings),
         len(kept),
+        top_n_per_source,
         min_score,
     )
     return kept, dropped, scored

@@ -24,15 +24,19 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from matomeru.config import AppConfig, RuntimeConfig
 from matomeru.jobs.adapters import enrich_postings, fetch_listings, needs_detail_fetch
+from matomeru.jobs.adapters.ashby import AshbyError
+from matomeru.jobs.adapters.bitbw import BitBWError
+from matomeru.jobs.adapters.eighty_thousand_hours import EightyThousandHoursError
 from matomeru.jobs.adapters.generic_html import GenericHtmlError
 from matomeru.jobs.adapters.successfactors import SuccessFactorsError
+from matomeru.jobs.adapters.transnetbw import TransnetBWError
 from matomeru.jobs.adapters.workday import WorkdayError
 from matomeru.jobs.config import JobsSource, source_label
-from matomeru.jobs.digest import render_jobs_digest, render_jobs_digest_html
+from matomeru.jobs.digest import JobsDigestItem, render_jobs_digest, render_jobs_digest_html
 from matomeru.jobs.funnel import apply_jobs_blocklist, funnel_jobs_postings
 from matomeru.jobs.models import JobPosting
 from matomeru.jobs.profile import load_cv_markdown, load_jobs_profile
@@ -77,7 +81,18 @@ class _Delivery:
 
 def _platform_error_message(label: str, error: Exception) -> str:
     """Human-readable per-source error line for the digest."""
-    if isinstance(error, (WorkdayError, SuccessFactorsError, GenericHtmlError)):
+    if isinstance(
+        error,
+        (
+            WorkdayError,
+            SuccessFactorsError,
+            GenericHtmlError,
+            AshbyError,
+            EightyThousandHoursError,
+            TransnetBWError,
+            BitBWError,
+        ),
+    ):
         return f"{label}: {error}"
     return f"{label}: collection failed ({type(error).__name__})"
 
@@ -173,7 +188,7 @@ async def run_jobs_pipeline(
     source_results: list[_SourceResult] = []
     # make_agent is a single entry point; cast to the jobs output type (see cli.py).
     agent = cast("Agent[None, JobSummary]", make_agent(runtime))
-    kept: list[tuple[JobPosting, str, str]] = []
+    kept: list[JobsDigestItem] = []
     rerank_rows: list[tuple[str, list]] = []  # (label, ScoredJob rows)
 
     candidates: list[JobPosting] = []
@@ -216,6 +231,7 @@ async def run_jobs_pipeline(
                 section_queries,
                 reranker.rerank_sections_with_argmax,
                 min_score=app.reranker_jobs_min_score,
+                top_n_per_source=app.reranker_jobs_top_n_per_source,
                 location_tiers=app.jobs_location_tiers,
                 location_penalty_fallback=app.jobs_location_penalty_fallback,
             )
@@ -223,10 +239,15 @@ async def run_jobs_pipeline(
             for posting, item in zip(candidates, scored, strict=True):
                 by_label.setdefault(posting.source, []).append(item)
             rerank_rows = list(by_label.items())
-            for label, items in by_label.items():
-                dropped_here = [p for p in candidates if p.source == label and p not in kept_postings]
-                if dropped_here:
-                    upsert_buffer.append((label, dropped_here))
+            # Funnel drops advance state (rank > N or below the floor is a
+            # verdict for this catalog snapshot, like a blocklist hit).
+            # Use the funnel's own dropped list — do not recompute by
+            # value equality, which misclassifies duplicate postings.
+            by_dropped: dict[str, list[JobPosting]] = {}
+            for posting in dropped:
+                by_dropped.setdefault(posting.source, []).append(posting)
+            for label, dropped_here in by_dropped.items():
+                upsert_buffer.append((label, dropped_here))
         except RerankerClientError as e:
             logger.error("Reranker failed for jobs run %s: %s", report_date_str, e)
             errors.append(f"reranker: {e}")
@@ -236,11 +257,12 @@ async def run_jobs_pipeline(
     # --- LLM fit screening (sequential; conservative exclusion) ---------------
     # The reranker measures similarity, not eligibility — the smoke runs put
     # lookalike postings (cross-lingual factory roles, location matches) above
-    # the threshold. The screening call judges actual fit; fits=false OR a
+    # the floor. The screening call judges actual fit: verdict 'no' OR a
     # failed call excludes the posting (log-only, like arXiv screening; not a
-    # partial-run condition). Excluded postings advance state: re-screening
-    # them tomorrow would produce the same verdict.
-    screened: list[JobPosting] = []
+    # partial-run condition). 'fit' and 'borderline' both proceed to
+    # summarization (borderline flagged in the digest). Excluded postings
+    # advance state: re-screening them tomorrow would produce the same verdict.
+    screened: list[tuple[JobPosting, JobFitDecision]] = []
     screened_labels: dict[str, list[JobPosting]] = {}
     for posting in kept_postings:
         try:
@@ -254,7 +276,7 @@ async def run_jobs_pipeline(
             )
             screened_labels.setdefault(posting.source, []).append(posting)
             continue
-        if not decision.fits:
+        if decision.verdict == "no":
             logger.info(
                 "jobs screening excluded %s (%s): %s",
                 posting.source,
@@ -263,15 +285,23 @@ async def run_jobs_pipeline(
             )
             screened_labels.setdefault(posting.source, []).append(posting)
             continue
-        screened.append(posting)
+        screened.append((posting, decision))
     for label, postings in screened_labels.items():
         upsert_buffer.append((label, postings))
 
     # --- LLM summaries (sequential, per-item isolation) ----------------------
-    for posting in screened:
+    for posting, decision in screened:
         try:
             summary = await summarize_job(agent, jobs_profile_text, cv_text, posting)
-            kept.append((posting, summary.summary, summary.why_relevant))
+            kept.append(
+                JobsDigestItem(
+                    posting=posting,
+                    summary=summary.summary,
+                    why_relevant=summary.why_relevant,
+                    verdict=cast(Literal["fit", "borderline"], decision.verdict),
+                    screening_reason=decision.reason,
+                )
+            )
         except Exception as e:
             logger.warning("Job summary failed for %s (%s): %s", posting.source, posting.id, e)
             errors.append(f"{posting.source}/{posting.id}: summary failed ({type(e).__name__})")
@@ -279,8 +309,8 @@ async def run_jobs_pipeline(
             # Posting NOT upserted: retried next run.
     # Summarized postings advance state (screened + rerank-dropped already did).
     summarized_labels: dict[str, list[JobPosting]] = {}
-    for posting, _s, _w in kept:
-        summarized_labels.setdefault(posting.source, []).append(posting)
+    for item in kept:
+        summarized_labels.setdefault(item.posting.source, []).append(item.posting)
     for label, postings in summarized_labels.items():
         upsert_buffer.append((label, postings))
 
@@ -291,6 +321,9 @@ async def run_jobs_pipeline(
         "candidates": len(candidates),
         "ranked": len(kept_postings),
         "kept": len(kept),
+        "borderline": sum(1 for item in kept if item.verdict == "borderline"),
+        "top_n_per_source": app.reranker_jobs_top_n_per_source,
+        "min_score": app.reranker_jobs_min_score,
     }
     body = render_jobs_digest(window.report_date, kept, counts, errors)
     body_html = render_jobs_digest_html(window.report_date, kept, counts, errors)

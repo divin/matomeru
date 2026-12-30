@@ -60,7 +60,7 @@ def make_app(tmp_path: Path, *sources: dict) -> AppConfig:  # type: ignore[no-un
             "cv_path": str(cv_path),
             "profile_path": str(profile_path),
             "location_penalty_fallback": -2.5,
-            "location_tiers": [{"pattern": "Stuttgart", "penalty": 0.0}],
+            "location_tiers": [{"pattern": "Example City", "penalty": 0.0}],
         }
     )
     return AppConfig(
@@ -137,7 +137,7 @@ def stub_delivery(monkeypatch: pytest.MonkeyPatch, *, fail_mail: bool = False) -
     async def fake_screen(agent, profile_text, cv_text, posting):  # type: ignore[no-untyped-def]
         from matomeru.llm import JobFitDecision
 
-        return JobFitDecision(fits=True, reason="fits")
+        return JobFitDecision(verdict="fit", reason="fits")
 
     monkeypatch.setattr(jobs_pipeline, "send_mail", fake_send_mail)
     monkeypatch.setattr(jobs_pipeline, "make_agent", lambda runtime: None)
@@ -206,7 +206,9 @@ SSF_SOURCE = {
 }
 
 
-def p(id: str, source: str, description: str = "desc", title: str = "Role", location: str = "Stuttgart") -> JobPosting:
+def p(
+    id: str, source: str, description: str = "desc", title: str = "Role", location: str = "Example City"
+) -> JobPosting:
     """Build a posting."""
     return JobPosting(id=id, title=title, source=source, description=description, location=location)
 
@@ -317,11 +319,11 @@ class TestJobsPipeline:
         """Location tiers order before the threshold; raw score beats the penalty."""
         runtime = make_runtime(tmp_path)
         app = make_app(tmp_path, SSF_SOURCE)
-        # Raw -5.0: Stuttgart (tier 0.0) keeps it; Noordwijk (fallback -2.5) drops it;
+        # Raw -5.0: Example City (tier 0.0) keeps it; Noordwijk (fallback -2.5) drops it;
         # a raw -8.0 posting passes nowhere.
-        local = p("S1", "example", description="x", title="Local Role", location="Stuttgart")
+        local = p("S1", "example", description="x", title="Local Role", location="Example City")
         abroad = p("S2", "example", description="x", title="Abroad Role", location="Noordwijk, NL")
-        weak = p("S3", "example", description="x", title="Weak Role", location="Stuttgart")
+        weak = p("S3", "example", description="x", title="Weak Role", location="Example City")
         stub_delivery(monkeypatch)
         stub_collection(monkeypatch, {"example": [local, abroad, weak]})
         FAKE_SCORES.clear()
@@ -498,7 +500,7 @@ class TestFitScreening:
     """The LLM screening pass between reranker and summaries."""
 
     def test_not_fitting_excluded_and_state_advanced(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A fits=false posting is excluded (log-only), no partial, state advanced."""
+        """A verdict=no posting is excluded (log-only), no partial, state advanced."""
         runtime = make_runtime(tmp_path)
         app = make_app(tmp_path, SSF_SOURCE)
         stub_delivery(monkeypatch)
@@ -507,7 +509,7 @@ class TestFitScreening:
         FAKE_SCORES.extend([-1.0])
 
         async def fake_screen(agent, profile_text, cv_text, posting):  # type: ignore[no-untyped-def]
-            return JobFitDecision(fits=False, reason="factory role, not ML")
+            return JobFitDecision(verdict="no", reason="factory role, not ML")
 
         monkeypatch.setattr(jobs_pipeline, "screen_job", fake_screen)
 
@@ -550,4 +552,28 @@ class TestFitScreening:
 
         body = SENT_MESSAGES[0][1]
         assert "ranked 1" in body
-        assert "kept 1 after fit screening" in body
+        assert "kept 1 after fit screening (0 borderline)" in body
+
+
+class TestBorderlineScreening:
+    """Borderline verdicts are delivered but flagged."""
+
+    def test_borderline_kept_and_flagged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        runtime = make_runtime(tmp_path)
+        app = make_app(tmp_path, SSF_SOURCE)
+        stub_delivery(monkeypatch)
+        stub_collection(monkeypatch, {"example": [p("S1", "example", description="x", title="Role")]})
+        FAKE_SCORES.clear()
+        FAKE_SCORES.extend([-1.0])
+
+        async def fake_screen(agent, profile_text, cv_text, posting):  # type: ignore[no-untyped-def]
+            return JobFitDecision(verdict="borderline", reason="seniority ambiguous")
+
+        monkeypatch.setattr(jobs_pipeline, "screen_job", fake_screen)
+        code = run_pipeline(app, runtime)
+        assert code == 0
+        body = SENT_MESSAGES[0][1]
+        assert "Role" in body
+        assert "Borderline fit" in body
+        assert "seniority ambiguous" in body
+        assert "kept 1 after fit screening (1 borderline)" in body

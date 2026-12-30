@@ -9,14 +9,28 @@ from matomeru.config import ConfigError
 
 # Platforms with an implemented adapter in v1. Detection in detect.py and
 # validation here must stay in sync with this set.
-KNOWN_PLATFORMS = ("workday", "successfactors-rss", "generic-html")
+KNOWN_PLATFORMS = (
+    "workday",
+    "successfactors-rss",
+    "generic-html",
+    "ashby",
+    "eighty-thousand-hours",
+    "transnetbw",
+    "bitbw",
+)
 
 # Default penalty applied to a posting whose location matches no tier.
 DEFAULT_LOCATION_PENALTY_FALLBACK = -1.0
 
 # Default reranker inclusion threshold for jobs, in raw logit space.
 # Same calibration procedure as arxiv_min_score; -6.0 mirrors its default.
+# This is a LOOSE FLOOR, not a strict gate: the funnel keeps the top
+# DEFAULT_JOBS_TOP_N_PER_SOURCE postings per source above it and the LLM
+# fit-screening stage decides among them.
 DEFAULT_JOBS_MIN_SCORE = -6.0
+
+# Default per-source top-N kept by the jobs funnel before LLM screening.
+DEFAULT_JOBS_TOP_N_PER_SOURCE = 5
 
 
 # Agreed default blocklist (grilled 2026-12-03): working students,

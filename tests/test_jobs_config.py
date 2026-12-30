@@ -54,7 +54,7 @@ class TestParseJobsConfig:
                 },
             ],
             "location_tiers": [
-                {"pattern": "Stuttgart", "penalty": 0.0},
+                {"pattern": "Example City", "penalty": 0.0},
                 {"pattern": "Baden-Württemberg", "penalty": -0.5},
                 {"pattern": "Germany", "penalty": -1.0},
                 {"pattern": "Europe", "penalty": -2.0},
@@ -70,7 +70,7 @@ class TestParseJobsConfig:
         assert jobs.sources[1].locale == "de_DE"
         assert jobs.sources[2].parser == "esa"
         assert jobs.location_tiers == [
-            LocationTier(pattern="Stuttgart", penalty=0.0),
+            LocationTier(pattern="Example City", penalty=0.0),
             LocationTier(pattern="Baden-Württemberg", penalty=-0.5),
             LocationTier(pattern="Germany", penalty=-1.0),
             LocationTier(pattern="Europe", penalty=-2.0),
@@ -114,7 +114,7 @@ class TestParseJobsConfig:
         with pytest.raises(ConfigError, match="pattern"):
             parse_jobs_config({"location_tiers": [{"penalty": 0.0}]})
         with pytest.raises(ConfigError, match="penalty"):
-            parse_jobs_config({"location_tiers": [{"pattern": "Stuttgart", "penalty": "zero"}]})
+            parse_jobs_config({"location_tiers": [{"pattern": "Example City", "penalty": "zero"}]})
 
     def test_sources_require_profile_paths(self) -> None:
         """With sources configured, both profile file paths are required."""
@@ -132,8 +132,8 @@ class TestJobsLocationPenalty:
         """Tiers are evaluated in configured order; first match applies."""
         from matomeru.jobs.config import location_penalty
 
-        tiers = [LocationTier(pattern="Stuttgart", penalty=0.0), LocationTier(pattern="Germany", penalty=-1.0)]
-        assert location_penalty("Stuttgart, Germany", tiers, -2.0) == 0.0
+        tiers = [LocationTier(pattern="Example City", penalty=0.0), LocationTier(pattern="Germany", penalty=-1.0)]
+        assert location_penalty("Example City, Germany", tiers, -2.0) == 0.0
         assert location_penalty("Jülich, Germany", tiers, -2.0) == -1.0
         assert location_penalty("Noordwijk, NL", tiers, -2.0) == -2.0
 
@@ -141,8 +141,8 @@ class TestJobsLocationPenalty:
         """Matching is substring-based and case-insensitive."""
         from matomeru.jobs.config import location_penalty
 
-        tiers = [LocationTier(pattern="baden-württemberg", penalty=-0.5)]
-        assert location_penalty("Tübingen, Baden-Württemberg", tiers, -1.0) == -0.5
+        tiers = [LocationTier(pattern="example state", penalty=-0.5)]
+        assert location_penalty("Example Town, Example State", tiers, -1.0) == -0.5
 
 
 class TestJobsInAppConfig:
@@ -163,7 +163,7 @@ platform = "workday"
 url = "https://ag.wd3.myworkdayjobs.com/en-US/Airbus"
 
 [[jobs.location_tiers]]
-pattern = "Stuttgart"
+pattern = "Example City"
 penalty = 0.0
 
 [notes]

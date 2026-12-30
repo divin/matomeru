@@ -14,6 +14,8 @@ structured/tool output support) is validated in phase 6's smoke test, not here.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -320,15 +322,19 @@ async def summarize_job(
     return result.output
 
 
-class JobFitDecision(BaseModel):
-    """LLM screening decision for one reranker-surviving job posting.
+JobFitVerdict = Literal["fit", "borderline", "no"]
 
-    Conservative exclusion, like the arXiv screening stage: a posting is
-    summarized only when ``fits`` is True; an uncertain or failed call
-    excludes the posting.
+
+class JobFitDecision(BaseModel):
+    """LLM screening decision for one funnel-surviving job posting.
+
+    Three tiers: ``fit`` and ``borderline`` both proceed to summarization
+    (borderline entries are flagged in the digest); ``no`` is a clear
+    blocker and is excluded log-only. A failed call still excludes
+    conservatively (see the pipeline's screening loop).
     """
 
-    fits: bool
+    verdict: JobFitVerdict
     reason: str
 
 
@@ -359,7 +365,12 @@ def build_jobs_screening_prompt(profile_text: str, cv_text: str, posting: JobPos
         "Decide whether this posting genuinely fits the CV and jobs profile:",
         "role content and direction, seniority, required language, and whether",
         "the location is realistically workable. Resembling profile keywords is",
-        "not enough — judge the actual fit. When uncertain, decide fits=false.",
+        "not enough — judge the actual fit.",
+        "verdict: 'fit' when it genuinely matches with no hard blocker;",
+        "'borderline' when it is plausible but uncertain (ambiguous seniority,",
+        "location, language, or partial overlap) — uncertainty goes to",
+        "'borderline', not 'no'; 'no' only for a clear blocker (ineligible,",
+        "wrong domain or seniority, excluded category).",
         "reason: one or two sentences, concrete about the decisive factors.",
     ]
     return "\n".join(lines)

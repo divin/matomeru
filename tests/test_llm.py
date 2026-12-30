@@ -388,3 +388,25 @@ async def test_screen_arxiv_paper_rejects_invalid_json_shape():
     )
     with pytest.raises(UnexpectedModelBehavior, match="maximum output retries"):
         await screen_arxiv_paper(agent, PROFILE, make_paper())
+
+
+# --- jobs fit-screening verdict tiers ---------------------------------------
+
+
+def test_jobs_screening_prompt_defines_three_tiers() -> None:
+    from matomeru.jobs.models import JobPosting
+    from matomeru.llm import build_jobs_screening_prompt
+
+    posting = JobPosting(id="J1", title="Role", source="example", description="desc")
+    prompt = build_jobs_screening_prompt("goals text", "cv text", posting)
+    assert "'borderline'" in prompt
+    assert "uncertainty goes to" in prompt
+    assert "fits=false" not in prompt
+
+
+def test_job_fit_decision_requires_verdict() -> None:
+    from matomeru.llm import JobFitDecision
+
+    assert JobFitDecision(verdict="borderline", reason="unclear").verdict == "borderline"
+    with pytest.raises(ValidationError):
+        JobFitDecision(verdict="maybe", reason="unclear")  # ty: ignore[invalid-argument-type]

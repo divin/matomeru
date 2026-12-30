@@ -24,7 +24,7 @@ hardware.
 [[profile.sections]]
 name = "arXiv relevance guidance"
 text = """
-Keep papers on: LLM agent research, tabular machine learning, and applied
+Keep papers on: <your research interests>
 statistics. Prefer papers with released code and demonstrated applicability.
 """
 
@@ -81,10 +81,12 @@ arxiv_min_score = -6.0
 # (default: off). Leave commented out until score distributions are known.
 # min_score = -8.0
 
-# Minimum adjusted reranker score for a job posting to be included
-# (raw logit space, after the location penalty; default: -6.0).
-# Calibrate from logged rerank_scores after the first live runs.
+# Loose adjusted-score floor for job postings (raw logit space, after
+# the location penalty; default: -6.0). The funnel keeps the top
+# jobs_top_n_per_source postings per source above this floor and the
+# LLM fit-screening stage decides among them.
 # jobs_min_score = -6.0
+# jobs_top_n_per_source = 5
 
 [notes]
 # Notes MCP folder paths (create these in your Notes vault, or let
@@ -103,8 +105,10 @@ jobs_folder = "Matomeru/Jobs"
 #     exclusions (any non-empty subset; unknown names are a ConfigError).
 #
 # Discover sources with: uv run matomeru-jobs probe <careers-url>
-# Supported platforms: workday, successfactors-rss, generic-html
-# (generic-html parsers: esa, bwi, tuebingen, hida).
+# Supported platforms: workday, successfactors-rss, generic-html,
+# ashby, eighty-thousand-hours, transnetbw, bitbw
+# (generic-html parsers: esa, bwi, tuebingen, hida, cyber-valley,
+# euraxess, euspa, enbw).
 
 [jobs]
 cv_path = "profile/cv.yaml"            # rendercv CV file (not committed)
@@ -136,13 +140,13 @@ penalty = -1.0
 platform = "workday"
 name = "example-workday"
 url = "https://example.wd3.myworkdayjobs.com/en-US/Example"
-# keywords = ["data", "machine learning"]   # empty = full catalog
+# keywords = ["<your search terms>"]   # empty = full catalog
 
 [[jobs.sources]]
 platform = "successfactors-rss"
 name = "example-sf"
 url = "https://jobs.example.com"
-keywords = ["Data Science"]
+keywords = ["<your search terms>"]
 locale = "de_DE"
 
 [[jobs.sources]]
@@ -150,3 +154,32 @@ platform = "generic-html"
 name = "esa"
 url = "https://jobs.esa.int/search/?createNewAlert=false&q=&locationsearch="
 parser = "esa"
+
+[[jobs.sources]]
+platform = "ashby"
+name = "example-ashby"
+url = "https://jobs.ashbyhq.com/example-co"
+# keywords = ["<your search terms>"]   # optional prefilter on title/department/team
+
+[[jobs.sources]]
+platform = "eighty-thousand-hours"
+name = "example-80k"
+url = "https://jobs.80000hours.org/"
+# keywords = ["<your search terms>"]   # Algolia query text
+# locale = "<e.g. Germany>"           # filters tags_location_80k
+
+[[jobs.sources]]
+platform = "transnetbw"
+name = "example-transnetbw"
+url = "https://webservices.transnetbw.de/jobs/json/"
+
+[[jobs.sources]]
+platform = "bitbw"
+name = "example-bitbw"
+url = "https://example.org/jobs-und-karriere/<listing-target>/"
+
+[[jobs.sources]]
+platform = "generic-html"
+name = "example-enbw"
+url = "https://careers.example.org/de/de/search-results?from=0&s=1"
+parser = "enbw"
